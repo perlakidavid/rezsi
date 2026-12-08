@@ -1,0 +1,9 @@
+# Valós személyes adat soha ne kerüljön a kód-repóba
+import/
+data/
+source_base/
+*.xlsx
+*.xls
+*.csv
+.env
+!tests/fixtures/*.xlsx
