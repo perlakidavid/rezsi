@@ -248,7 +248,10 @@ function viewOverview() {
     ? r.pays.filter((p) => !isPaid(p)).reduce((a, p) => a + Number(p.amount || 0), 0)
     : (expectedAmount(r.pv, payments) || 0)), 0);
   const doneCount = dueRows.length - openRows.length;
-  const pct = dueRows.length ? Math.round((doneCount / dueRows.length) * 100) : 0;
+  // haladás: az e havi számlák + a korábbi számlával már lefedett (két-/háromhavi) tételek
+  const trackRows = rows.filter((r) => isDueRow(r) || r.status === 'covered');
+  const okCount = trackRows.filter((r) => r.status === 'paid' || r.status === 'covered').length;
+  const pct = trackRows.length ? Math.round((okCount / trackRows.length) * 100) : 0;
   const provIds = new Set(providers.map((p) => p.id));
   // összehasonlítás időarányosan: a két-/háromhavi számlák az elszámolási időszakukra szétosztva
   const cmpNow = monthTotalAccrual(providers, period, payments);
@@ -261,11 +264,11 @@ function viewOverview() {
   const groups = groupByProperty(rows, (r) => r.pv);
   const order = { unpaid: 0, overdue: 0, soon: 1, due: 2, paid: 3, covered: 4, none: 5 };
   const groupHead = (pid, list) => {
-    const due = list.filter(isDueRow);
-    const done = due.filter((r) => r.status === 'paid').length;
-    const all = due.length > 0 && done === due.length;
+    const track = list.filter((r) => isDueRow(r) || r.status === 'covered');
+    const ok = track.filter((r) => r.status === 'paid' || r.status === 'covered').length;
+    const all = track.length > 0 && ok === track.length;
     return `<h2 class="group-head ${all ? 'all-paid' : ''}"><span>${h(propName(pid))}</span>
-      ${due.length ? `<span class="group-count">${all ? '✓ minden fizetve' : `${done} / ${due.length} fizetve`}</span>` : ''}</h2>`;
+      ${track.length ? `<span class="group-count">${all ? '✓ minden rendben' : `${ok} / ${track.length} rendben`}</span>` : ''}</h2>`;
   };
 
   return `
@@ -277,13 +280,13 @@ function viewOverview() {
     ${!isCurrent ? `<p class="center"><button class="link" data-action="month-today">Ugrás az aktuális hónapra</button></p>` : ''}
     ${propertyFilter()}
     <div class="stats">
-      <div class="stat ${dueRows.length && !openRows.length ? 'good' : ''}"><div class="stat-label">Fizetve</div><div class="stat-value">${money(paidSum)}</div><div class="stat-sub">${doneCount} / ${dueRows.length} tétel</div></div>
-      <div class="stat"><div class="stat-label">Hátra (becsült)</div><div class="stat-value">${money(openSum)}</div><div class="stat-sub">${openRows.length} tétel</div></div>
+      <div class="stat ${dueRows.length && !openRows.length ? 'good' : ''}"><div class="stat-label">Fizetve</div><div class="stat-value">${money(paidSum)}</div><div class="stat-sub">${doneCount} / ${dueRows.length} e havi számla</div></div>
+      <div class="stat"><div class="stat-label">Hátra (becsült)</div><div class="stat-value">${money(openSum)}</div><div class="stat-sub">${openRows.length} számla</div></div>
       <div class="stat"><div class="stat-label">Ebben a hónapban fizetendő</div><div class="stat-value">${money(paidSum + openSum)}</div><div class="stat-sub">fizetett + hátralévő</div></div>
     </div>
-    ${dueRows.length ? `<div class="progress ${openRows.length ? '' : 'done'}">
+    ${trackRows.length ? `<div class="progress ${okCount === trackRows.length ? 'done' : ''}" title="Rendben = ebben a hónapban kifizetve, vagy egy korábbi (két-/háromhavi) számla már lefedi">
       <div class="progress-bar" style="width:${pct}%"></div>
-      <span class="progress-label">${openRows.length ? `${doneCount} / ${dueRows.length} fizetve` : '✓ Ebben a hónapban minden fizetve'}</span></div>` : ''}
+      <span class="progress-label">${okCount === trackRows.length ? '✓ Ebben a hónapban minden rendben' : `${okCount} / ${trackRows.length} rendben · ${openRows.length} fizetendő`}</span></div>` : ''}
     ${older.length ? `
       <section class="card warn">
         <h2>⚠ Elmaradt korábbi tételek</h2>
@@ -293,7 +296,7 @@ function viewOverview() {
               <div class="item-title">${h(pv.name)}</div>
               <div class="item-sub">${periodLabel(p)} · ${h(propName(pv.propertyId))} · határidő ${shortDate(dueDate(pv, p))}</div>
             </a>
-            <div class="item-side"><button class="btn pay" data-action="pay" data-provider="${h(pv.id)}" data-period="${p}">Fizetve</button></div>
+            <div class="item-side"><button class="btn pay" data-action="pay" data-provider="${h(pv.id)}" data-period="${p}" title="Fizetettnek jelölöm">✓ Kifizettem</button></div>
           </div>`).join('')}
       </section>` : ''}
     ${openOther.length ? `
@@ -306,7 +309,7 @@ function viewOverview() {
               <div class="item-title">${h(pv?.name || '?')} · ${money(p.amount)}</div>
               <div class="item-sub">${[periodLabel(p.period), propName(pv?.propertyId), p.invoiceNo && `számla: ${p.invoiceNo}`, billingLabel(p)].filter(Boolean).map(h).join(' · ')}</div>
             </a>
-            <div class="item-side"><button class="btn pay" data-action="pay-edit" data-id="${h(p.id)}" data-mark="1">Fizetve</button></div>
+            <div class="item-side"><button class="btn pay" data-action="pay-edit" data-id="${h(p.id)}" data-mark="1" title="Fizetettnek jelölöm">✓ Kifizettem</button></div>
           </div>`;
         }).join('')}
       </section>` : ''}
@@ -385,14 +388,14 @@ function itemRow({ pv, status, pays, cover }) {
   const who = [...new Set(paid.map((p) => p.paidBy).filter(Boolean))].join(', ');
   let side;
   if (unpaid.length) {
-    side = `<button class="btn pay" data-action="pay-edit" data-id="${h(unpaid[0].id)}" data-mark="1">Fizetve</button>`;
+    side = `<button class="btn pay" data-action="pay-edit" data-id="${h(unpaid[0].id)}" data-mark="1" title="Fizetettnek jelölöm">✓ Kifizettem</button>`;
   } else if (paid.length) {
     side = `<button class="paid-chip" ${paid.length === 1 ? `data-action="pay-edit" data-id="${h(paid[0].id)}"` : `data-action="goto" data-href="#/szolgaltato/${h(pv.id)}"`}>
       ✓ ${money(paidSum)}<small>${paid.length > 1 ? `${paid.length} számla · ` : ''}${last ? shortDate(last) : 'dátum nélkül'}${who ? ' · ' + h(who) : ''}</small></button>`;
   } else if (status === 'none' || status === 'covered') {
     side = `<button class="btn small" data-action="pay" data-provider="${h(pv.id)}" data-period="${ui.month}" title="Számla / fizetés rögzítése erre a hónapra">+ Rögzítés</button>`;
   } else {
-    side = `<button class="btn pay" data-action="pay" data-provider="${h(pv.id)}" data-period="${ui.month}">Fizetve</button>`;
+    side = `<button class="btn pay" data-action="pay" data-provider="${h(pv.id)}" data-period="${ui.month}" title="Fizetettnek jelölöm">✓ Kifizettem</button>`;
   }
   const coverTxt = cover ? (billingLabel(cover) ? `${shortRange(cover)} számla` : `${MONTHS_SHORT[Number(cover.period.slice(5)) - 1]}. havi számla`) : '';
   const next = status === 'none' ? nextDuePeriod(pv, ui.month) : null;
@@ -1215,7 +1218,7 @@ window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); }
 window.addEventListener('online', () => store.sync());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') store.sync(); });
 
-const APP_VERSION = '0.5.0';
+const APP_VERSION = '0.5.1';
 
 (async () => {
   await store.tryAutoUnlock();
