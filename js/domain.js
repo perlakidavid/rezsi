@@ -2,7 +2,7 @@
 
 export const CATEGORIES = [
   'Áram', 'Gáz', 'Víz-csatorna', 'Távhő', 'Közös költség', 'Szemétszállítás',
-  'Internet / TV', 'Telefon', 'Lakásbiztosítás', 'Helyi adó', 'Egyéb',
+  'Internet / TV', 'Telefon', 'Lakásbiztosítás', 'Helyi adó', 'Takarítás', 'Egyéb',
 ];
 
 export const CYCLES = {
@@ -63,7 +63,7 @@ export const isPaid = (p) => p.paid !== false;
 const stepOf = (provider) => CYCLES[provider.cycle || 'monthly']?.step ?? 1;
 
 /** Fizetett tétel van-e a szolgáltatónál a ciklus-ablakban (hosszabb ciklusnál a fizetés hónapja eltolódhat). */
-function coveredNearby(provider, period, payments) {
+export function coveredNearby(provider, period, payments) {
   const step = stepOf(provider);
   if (step <= 1) return false;
   const lo = addMonths(period, -(step - 1));

@@ -2,7 +2,7 @@ import { store, uid } from './store.js';
 import {
   CATEGORIES, CYCLES, METHODS, MONTHS, MONTHS_SHORT, STATUS_LABEL,
   addMonths, currentPeriod, periodLabel, todayISO, isDue, dueDate, statusOf,
-  overdueBefore, expectedAmount, money, shortDate, yearReport, isPaid, openInvoices, billingLabel,
+  overdueBefore, expectedAmount, money, shortDate, yearReport, isPaid, openInvoices, billingLabel, coveredNearby,
 } from './domain.js';
 import { sampleData } from './sample.js';
 import { isEnvelope } from './crypto.js';
@@ -17,7 +17,7 @@ const sel = (cond) => (cond ? 'selected' : '');
 
 const ui = {
   month: currentPeriod(),
-  property: 'all',
+  property: null, // null = alapértelmezett (lakóingatlan)
   year: new Date().getFullYear(),
 };
 
@@ -177,22 +177,36 @@ function renderLock() {
 
 // ------------------------------------------------------------------ helpers
 function providersSorted() {
-  const props = store.list('properties');
+  const props = propsOrdered();
   const order = new Map(props.map((p, i) => [p.id, i]));
   return store.list('providers').sort((a, b) =>
     (order.get(a.propertyId) ?? 99) - (order.get(b.propertyId) ?? 99) || a.name.localeCompare(b.name, 'hu'));
 }
 const propName = (id) => store.get('properties', id)?.name || 'Ingatlan nélkül';
 
-function propertyFilter() {
+/** Ingatlanok: a lakóingatlan (home) elöl, a többi az eredeti sorrendben. */
+function propsOrdered() {
   const props = store.list('properties');
+  return [...props.filter((p) => p.home), ...props.filter((p) => !p.home)];
+}
+/** Az aktív ingatlan-szűrő: választott ingatlan, 'all', vagy alapértelmezésként a lakóingatlan. */
+function curProp() {
+  const props = propsOrdered();
+  if (ui.property === 'all' && props.length > 1) return 'all';
+  if (ui.property && props.some((p) => p.id === ui.property)) return ui.property;
+  return props[0]?.id || 'all';
+}
+
+function propertyFilter() {
+  const props = propsOrdered();
   if (props.length < 2) return '';
+  const cur = curProp();
   return `<div class="chips">
-    <button data-action="filter" data-id="all" class="chip ${ui.property === 'all' ? 'on' : ''}">Mind</button>
-    ${props.map((p) => `<button data-action="filter" data-id="${h(p.id)}" class="chip ${ui.property === p.id ? 'on' : ''}">${h(p.name)}</button>`).join('')}
+    ${props.map((p) => `<button data-action="filter" data-id="${h(p.id)}" class="chip ${cur === p.id ? 'on' : ''}">${p.home ? '🏠 ' : ''}${h(p.name)}</button>`).join('')}
+    <button data-action="filter" data-id="all" class="chip ${cur === 'all' ? 'on' : ''}">Mind</button>
   </div>`;
 }
-const matchProp = (pv) => ui.property === 'all' || pv.propertyId === ui.property;
+const matchProp = (pv) => { const cur = curProp(); return cur === 'all' || pv.propertyId === cur; };
 
 function groupByProperty(items, getProv) {
   const groups = new Map();
@@ -209,22 +223,42 @@ function viewOverview() {
   const period = ui.month;
   const payments = store.list('payments');
   const providers = providersSorted().filter(matchProp);
+  // Minden aktív szolgáltató megjelenik (a nem esedékesek is), plusz az inaktívak, ha van tételük a hónapban.
   const rows = providers
-    .map((pv) => ({ pv, status: statusOf(pv, period, payments), pays: payments.filter((p) => p.providerId === pv.id && p.period === period) }))
-    .filter((r) => r.status !== 'none');
+    .map((pv) => {
+      const pays = payments.filter((p) => p.providerId === pv.id && p.period === period);
+      let status = statusOf(pv, period, payments);
+      if (status === 'none' && coveredNearby(pv, period, payments)) status = 'covered';
+      return { pv, status, pays };
+    })
+    .filter((r) => r.pays.length || (r.pv.active !== false && (!r.pv.until || period <= r.pv.until)));
+  const isDueRow = (r) => r.status !== 'none' && r.status !== 'covered';
+  const dueRows = rows.filter(isDueRow);
 
-  const paidSum = rows.reduce((s, r) => s + r.pays.filter(isPaid).reduce((a, p) => a + Number(p.amount || 0), 0), 0);
-  const openRows = rows.filter((r) => r.status !== 'paid');
+  const paidSum = dueRows.reduce((s, r) => s + r.pays.filter(isPaid).reduce((a, p) => a + Number(p.amount || 0), 0), 0);
+  const openRows = dueRows.filter((r) => r.status !== 'paid');
   const openSum = openRows.reduce((s, r) => s + (r.status === 'unpaid'
     ? r.pays.filter((p) => !isPaid(p)).reduce((a, p) => a + Number(p.amount || 0), 0)
     : (expectedAmount(r.pv, payments) || 0)), 0);
+  const doneCount = dueRows.length - openRows.length;
+  const pct = dueRows.length ? Math.round((doneCount / dueRows.length) * 100) : 0;
+  const provIds = new Set(providers.map((p) => p.id));
+  const monthTotal = (per) => payments.filter((p) => p.period === per && provIds.has(p.providerId)).reduce((a, p) => a + Number(p.amount || 0), 0);
+  const prevMonth = monthTotal(addMonths(period, -1));
+  const lastYear = monthTotal(addMonths(period, -12));
   const isCurrent = period === currentPeriod();
   const older = isCurrent || period > currentPeriod() ? overdueBefore(providers, payments, period, 12) : [];
-  const provIds = new Set(providers.map((p) => p.id));
   const openOther = openInvoices(payments).filter((p) => p.period !== period && provIds.has(p.providerId));
 
   const groups = groupByProperty(rows, (r) => r.pv);
-  const order = { unpaid: 0, overdue: 0, soon: 1, due: 2, paid: 3 };
+  const order = { unpaid: 0, overdue: 0, soon: 1, due: 2, paid: 3, covered: 4, none: 5 };
+  const groupHead = (pid, list) => {
+    const due = list.filter(isDueRow);
+    const done = due.filter((r) => r.status === 'paid').length;
+    const all = due.length > 0 && done === due.length;
+    return `<h2 class="group-head ${all ? 'all-paid' : ''}"><span>${h(propName(pid))}</span>
+      ${due.length ? `<span class="group-count">${all ? '✓ minden fizetve' : `${done} / ${due.length} fizetve`}</span>` : ''}</h2>`;
+  };
 
   return `
     <div class="month-nav">
@@ -235,9 +269,14 @@ function viewOverview() {
     ${!isCurrent ? `<p class="center"><button class="link" data-action="month-today">Ugrás az aktuális hónapra</button></p>` : ''}
     ${propertyFilter()}
     <div class="stats">
-      <div class="stat"><div class="stat-label">Fizetve</div><div class="stat-value">${money(paidSum)}</div><div class="stat-sub">${rows.length - openRows.length} / ${rows.length} tétel</div></div>
+      <div class="stat ${dueRows.length && !openRows.length ? 'good' : ''}"><div class="stat-label">Fizetve</div><div class="stat-value">${money(paidSum)}</div><div class="stat-sub">${doneCount} / ${dueRows.length} tétel</div></div>
       <div class="stat"><div class="stat-label">Hátra (becsült)</div><div class="stat-value">${money(openSum)}</div><div class="stat-sub">${openRows.length} tétel</div></div>
+      <div class="stat"><div class="stat-label">Havi összesen (becsült)</div><div class="stat-value">${money(paidSum + openSum)}</div><div class="stat-sub">fizetett + hátralévő</div></div>
+      <div class="stat"><div class="stat-label">Összehasonlítás</div><div class="stat-sub cmp">előző hónap: <b>${money(prevMonth)}</b><br>tavaly ${MONTHS[Number(period.slice(5)) - 1]}: <b>${money(lastYear)}</b></div></div>
     </div>
+    ${dueRows.length ? `<div class="progress ${openRows.length ? '' : 'done'}">
+      <div class="progress-bar" style="width:${pct}%"></div>
+      <span class="progress-label">${openRows.length ? `${doneCount} / ${dueRows.length} fizetve` : '✓ Ebben a hónapban minden fizetve'}</span></div>` : ''}
     ${older.length ? `
       <section class="card warn">
         <h2>⚠ Elmaradt korábbi tételek</h2>
@@ -264,10 +303,10 @@ function viewOverview() {
           </div>`;
         }).join('')}
       </section>` : ''}
-    ${rows.length === 0 ? `<p class="empty">Ebben a hónapban nincs esedékes tétel.${store.list('providers').length ? '' : ' Vegyél fel szolgáltatókat a <a href="#/szolgaltatok">Szolgáltatók</a> fülön.'}</p>` : ''}
+    ${rows.length === 0 ? `<p class="empty">Ehhez az ingatlanhoz még nincs szolgáltató.${store.list('providers').length ? '' : ' Vegyél fel szolgáltatókat a <a href="#/szolgaltatok">Szolgáltatók</a> fülön.'}</p>` : ''}
     <div class="cols">${[...groups.entries()].map(([pid, list]) => `
       <section class="group">
-        <h2>${h(propName(pid))}</h2>
+        ${groupHead(pid, list)}
         ${list.sort((a, b) => order[a.status] - order[b.status]).map(itemRow).join('')}
       </section>`).join('')}</div>
     <p class="center"><button class="btn" data-action="pay" data-free="1" data-period="${period}">+ Új számla / fizetés rögzítése</button></p>`;
@@ -277,7 +316,7 @@ function itemRow({ pv, status, pays }) {
   const exp = expectedAmount(pv, store.list('payments'));
   const paid = pays.filter(isPaid);
   const unpaid = pays.filter((p) => !isPaid(p));
-  const sub = [pv.category, status !== 'paid' && status !== 'unpaid' ? `határidő ${shortDate(dueDate(pv, ui.month))}` : '',
+  const sub = [pv.category, !['paid', 'unpaid', 'none', 'covered'].includes(status) ? `határidő ${shortDate(dueDate(pv, ui.month))}` : '',
     unpaid.length ? `nyitott: ${money(unpaid.reduce((s, p) => s + Number(p.amount || 0), 0))}` : (exp && !pays.length ? `~${money(exp)}` : ''),
     METHODS[pv.paymentMethod]].filter(Boolean).map(h).join(' · ');
   const paidSum = paid.reduce((s, p) => s + Number(p.amount || 0), 0);
@@ -289,13 +328,18 @@ function itemRow({ pv, status, pays }) {
   } else if (paid.length) {
     side = `<button class="paid-chip" ${paid.length === 1 ? `data-action="pay-edit" data-id="${h(paid[0].id)}"` : `data-action="goto" data-href="#/szolgaltato/${h(pv.id)}"`}>
       ✓ ${money(paidSum)}<small>${paid.length > 1 ? `${paid.length} számla · ` : ''}${last ? shortDate(last) : 'dátum nélkül'}${who ? ' · ' + h(who) : ''}</small></button>`;
+  } else if (status === 'none' || status === 'covered') {
+    side = `<button class="btn small" data-action="pay" data-provider="${h(pv.id)}" data-period="${ui.month}" title="Számla / fizetés rögzítése erre a hónapra">+ Rögzítés</button>`;
   } else {
     side = `<button class="btn pay" data-action="pay" data-provider="${h(pv.id)}" data-period="${ui.month}">Fizetve</button>`;
   }
+  const badge = status === 'paid' ? '' : status === 'none' ? '<span class="badge none">Nem esedékes</span>'
+    : status === 'covered' ? '<span class="badge covered">✓ Ciklusban fizetve</span>'
+    : `<span class="badge ${status}">${STATUS_LABEL[status]}</span>`;
   return `
     <div class="item status-${status}">
       <a class="item-main" href="#/szolgaltato/${h(pv.id)}">
-        <div class="item-title">${h(pv.name)} ${status !== 'paid' ? `<span class="badge ${status}">${STATUS_LABEL[status]}</span>` : ''}</div>
+        <div class="item-title">${status === 'paid' ? '<span class="tick">✓</span> ' : ''}${h(pv.name)} ${badge}</div>
         <div class="item-sub">${sub}</div>
       </a>
       <div class="item-side">${side}</div>
@@ -546,7 +590,7 @@ function viewProvider(id) {
 }
 
 function viewProviderForm(id) {
-  const pv = id ? store.get('providers', id) : { cycle: 'monthly', paymentMethod: 'transfer', active: true, since: currentPeriod(), propertyId: ui.property !== 'all' ? ui.property : store.list('properties')[0]?.id };
+  const pv = id ? store.get('providers', id) : { cycle: 'monthly', paymentMethod: 'transfer', active: true, since: currentPeriod(), propertyId: curProp() !== 'all' ? curProp() : propsOrdered()[0]?.id };
   if (!pv) return `<p>A szolgáltató nem található.</p>`;
   const props = store.list('properties');
   const v = (k) => h(pv[k] ?? '');
@@ -651,7 +695,10 @@ function viewReports() {
 
   return `
     <div class="title-row"><h1>Kimutatás</h1>
-      <select data-action="year" aria-label="Év">${years.map((y) => `<option ${sel(y === ui.year)}>${y}</option>`).join('')}</select>
+      <span class="title-tools">
+        <button class="btn small" data-action="export-xlsx" title="Minden adat letöltése Excelben">⬇ Excel</button>
+        <select data-action="year" aria-label="Év">${years.map((y) => `<option ${sel(y === ui.year)}>${y}</option>`).join('')}</select>
+      </span>
     </div>
     ${propertyFilter()}
     <div class="stats">
@@ -674,7 +721,7 @@ function viewReports() {
       </details>
     </section>
     <div class="cols"><div>
-    ${ui.property === 'all' && rep.byProperty.length > 1 ? breakdown('Ingatlanonként', rep.byProperty, rep.total) : ''}
+    ${curProp() === 'all' && rep.byProperty.length > 1 ? breakdown('Ingatlanonként', rep.byProperty, rep.total) : ''}
     ${breakdown('Kategóriánként', rep.byCategory, rep.total)}
     </div>
     <section class="card">
@@ -772,7 +819,7 @@ function openNoteDialog(id) {
 // ------------------------------------------------------------------ settings
 function viewSettings() {
   const cfg = store.config;
-  const props = store.list('properties');
+  const props = propsOrdered();
   const { status, message } = store.syncState;
   return `
     <h1>Beállítások</h1>
@@ -780,7 +827,7 @@ function viewSettings() {
     <section class="card">
       <div class="title-row"><h2>Ingatlanok</h2><a class="btn small" href="#/ingatlan/uj">+ Új</a></div>
       ${props.length ? props.map((p) => `
-        <a class="item" href="#/ingatlan/${h(p.id)}"><div class="item-main"><div class="item-title">${h(p.name)}</div>
+        <a class="item" href="#/ingatlan/${h(p.id)}"><div class="item-main"><div class="item-title">${h(p.name)}${p.home ? ' <span class="badge">🏠 lakóingatlan</span>' : ''}</div>
         <div class="item-sub">${h(p.address || '')}</div></div><div class="item-side chevron">›</div></a>`).join('')
         : '<p class="muted">Még nincs ingatlan.</p>'}
     </section>
@@ -802,6 +849,12 @@ function viewSettings() {
         <label class="btn">Visszaállítás fájlból<input type="file" accept=".json,.enc,application/json" data-action="import-file" hidden></label>
       </div>
       <p class="muted small">Az olvasható JSON titkosítatlan – csak saját eszközön tárold, és töröld használat után.</p>
+    </section>
+    <section class="card">
+      <h2>Excel export</h2>
+      <p class="muted">Az összes számla és fizetés, havi összesítő évenként és a szolgáltatók adatlapja egy .xlsx fájlban (Excel, Numbers, Google Táblázatok).</p>
+      <button class="btn" data-action="export-xlsx">Excel letöltése</button>
+      <p class="muted small">A fájl titkosítatlan – csak saját eszközön tárold.</p>
     </section>
     <section class="card">
       <h2>Excel import</h2>
@@ -829,7 +882,11 @@ function viewPropertyForm(id) {
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const f = Object.fromEntries(new FormData(form));
-      await store.upsert('properties', { ...p, name: f.name.trim(), address: f.address.trim(), notes: f.notes });
+      const home = f.home != null;
+      const saved = await store.upsert('properties', { ...p, name: f.name.trim(), address: f.address.trim(), notes: f.notes, home });
+      if (home) { // csak egy lakóingatlan lehet
+        for (const o of store.list('properties')) if (o.home && o.id !== saved.id) await store.upsert('properties', { ...o, home: false });
+      }
       location.hash = '#/beallitasok';
     });
     $('#prop-delete')?.addEventListener('click', async () => {
@@ -846,13 +903,14 @@ function viewPropertyForm(id) {
       <label>Megnevezés<input name="name" value="${h(p.name)}" required placeholder="pl. Otthon"></label>
       <label>Cím<input name="address" value="${h(p.address)}"></label>
       <label>Megjegyzés<textarea name="notes" rows="3">${h(p.notes)}</textarea></label>
+      <label class="check"><input type="checkbox" name="home" ${p.home ? 'checked' : ''}> 🏠 Lakóingatlan (alapértelmezett az áttekintőn és a kimutatásokban)</label>
       <div class="actions">${id ? `<button type="button" class="btn danger" id="prop-delete">Törlés</button>` : ''}<span class="spacer"></span><button class="btn primary">Mentés</button></div>
     </form>`;
 }
 
-function download(name, text) {
+function download(name, content, type = 'application/json') {
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([text], { type: 'application/json' }));
+  a.href = URL.createObjectURL(new Blob([content], { type }));
   a.download = name;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
@@ -955,7 +1013,7 @@ function openImportDialog(a) {
       await store.bulkUpsert('payments', toWrite);
       dlg.close();
       toast(`Importálva: ${toWrite.length} tétel${skipped ? ` · ${skipped} már szerepelt az appban, kihagyva` : ''}`);
-      ui.property = 'all';
+      ui.property = propertyId;
       location.hash = '#/szolgaltatok';
     } catch (ex) {
       alert(`Hiba: ${ex.message}`);
@@ -1011,6 +1069,12 @@ document.addEventListener('click', async (e) => {
       download(`rezsi-mentes-${todayISO()}.json`, JSON.stringify(await encryptJson(store.ctx, store.data)));
       break;
     }
+    case 'export-xlsx': {
+      const [{ buildExportSheets }, { writeWorkbook }] = await Promise.all([import('./export.js'), import('./xlsxwriter.js')]);
+      download(`rezsi-${todayISO()}.xlsx`, writeWorkbook(buildExportSheets(store.data)),
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      break;
+    }
     case 'export-plain':
       if (confirm('Titkosítatlan fájlt töltesz le. Folytatod?')) {
         const d = {};
@@ -1062,7 +1126,7 @@ window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); }
 window.addEventListener('online', () => store.sync());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') store.sync(); });
 
-const APP_VERSION = '0.2.0';
+const APP_VERSION = '0.4.0';
 
 (async () => {
   await store.tryAutoUnlock();

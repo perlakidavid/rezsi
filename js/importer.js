@@ -33,7 +33,7 @@ export function guessCategory(name) {
     [/aram|villany|e-?on|mvm|elmu|emasz/, 'Áram'], [/gaz|fogaz|foldgaz/, 'Gáz'], [/viz|csatorna|drv|vizmu/, 'Víz-csatorna'],
     [/tavho|futes/, 'Távhő'], [/kozos/, 'Közös költség'], [/szemet|hulladek|kuka/, 'Szemétszállítás'],
     [/internet|tv|telekom|vodafone|digi|yettel/, 'Internet / TV'], [/telefon|mobil/, 'Telefon'],
-    [/biztosit/, 'Lakásbiztosítás'], [/ado|epitmeny|telekado/, 'Helyi adó'],
+    [/takarit/, 'Takarítás'], [/biztosit/, 'Lakásbiztosítás'], [/ado|epitmeny|telekado/, 'Helyi adó'],
   ];
   for (const [re, cat] of rules) if (re.test(t)) return cat;
   return CATEGORIES.at(-1);

@@ -3,7 +3,7 @@ import { addMonths, currentPeriod, isDue, dueDate } from './domain.js';
 
 export function sampleData() {
   const properties = [
-    { id: 'prop-otthon', name: 'Otthon', address: '1111 Budapest, Minta utca 1.', notes: '' },
+    { id: 'prop-otthon', name: 'Otthon', home: true, address: '1111 Budapest, Minta utca 1.', notes: '' },
     { id: 'prop-nyaralo', name: 'Nyaraló', address: '8600 Siófok, Példa sor 2.', notes: 'Télen víztelenítve.' },
   ];
   const P = (o) => ({ cycle: 'monthly', paymentMethod: 'transfer', active: true, since: '2025-01', ...o });

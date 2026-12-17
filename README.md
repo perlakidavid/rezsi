@@ -27,7 +27,15 @@ Statikus webapp GitHub Pages-en. Az adat egy **privát** repóban van, kliensold
 - **Szolgáltatók:** adatlap (számlaszám, közlemény, azonosítók másolás gombbal, portál link, „hol a jelszó”).
 - **Kimutatás:** éves/havi összesítés ingatlanonként, kategóriánként, szolgáltatónként.
 - **Ha velem történik valami:** szabad szöveges szakaszok + automatikus „hogyan kell fizetni” lista. Nyomtatható.
-- **Beállítások:** ingatlanok, mentés/visszaállítás, jelszócsere, token csere, **Excel import**.
+- **Beállítások:** ingatlanok, mentés/visszaállítás, jelszócsere, token csere, **Excel import / export**.
+
+### Excel export
+Beállítások → Excel export (vagy Kimutatás → ⬇ Excel). Egy .xlsx fájl három lappal: *Fizetések* (minden számla/fizetés,
+szűrhető), *Havi összesítő* (évenként szolgáltatónként jan–dec + összesen), *Szolgáltatók* (adatlap). A fájl titkosítatlan.
+
+### Takarítás (és más számlás szolgáltatás)
+Új szolgáltató, kategória *Takarítás*, havonta, banki átutalás (kedvezményezett, számlaszám). Ha megjön a számla:
+„+ Új számla” → Kifizetve pipa nélkül = nyitott számla az Áttekintőben; utalás után „Fizetve”. Havi több számla is lehet.
 
 ### Excel import (a régi követőfájlok)
 Beállítások → Excel import → .xlsx kiválasztása (telefonon a Fájlok appból). Az importáló a fejlécsor alapján
