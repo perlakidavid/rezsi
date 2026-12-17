@@ -209,6 +209,92 @@ export function billingLabel(p) {
   return p.billFrom === p.billTo ? f(p.billFrom) : `${f(p.billFrom)}–${f(p.billTo)}`;
 }
 
+// --- fogyasztás (mennyiség, óraállás) ---
+export const METERING = {
+  '': 'Nincs mérés',
+  reading: 'Óraállás – rendszeres leolvasás',
+  quantity: 'Mennyiség a számláról',
+};
+
+/** Alapértelmezett mértékegység a kategória alapján. */
+export function defaultUnit(category = '') {
+  if (/áram|villany/i.test(category)) return 'kWh';
+  if (/gáz|víz/i.test(category)) return 'm³';
+  if (/távhő/i.test(category)) return 'GJ';
+  return '';
+}
+
+const qtyFmt = new Intl.NumberFormat('hu-HU', { maximumFractionDigits: 1 });
+export function qty(n, unit = '') {
+  return n == null || isNaN(n) ? '–' : `${qtyFmt.format(n)}${unit ? ' ' + unit : ''}`;
+}
+
+/** Egy időtartam [from, to) mennyiségének szétosztása hónapokra, a napok arányában. */
+export function spreadInterval(fromISO, toISO, total) {
+  const t0 = Date.parse(`${fromISO}T00:00:00Z`), t1 = Date.parse(`${toISO}T00:00:00Z`);
+  if (!(t1 > t0)) return [[toISO.slice(0, 7), total]];
+  const out = [];
+  for (let per = fromISO.slice(0, 7); per <= toISO.slice(0, 7) && out.length < 60; per = addMonths(per, 1)) {
+    const { y, m } = parsePeriod(per);
+    const ov = Math.min(Date.UTC(y, m, 1), t1) - Math.max(Date.UTC(y, m - 1, 1), t0);
+    if (ov > 0) out.push([per, (total * ov) / (t1 - t0)]);
+  }
+  return out;
+}
+
+/**
+ * Két egymást követő leolvasás közti szakaszok.
+ * Mérőcserénél (reset) vagy csökkenő óraállásnál a szakasz érvénytelen (nem számít bele a fogyasztásba).
+ */
+export function readingIntervals(readings) {
+  const rs = readings.filter((r) => isoOk(r.date) && r.value !== '' && r.value != null && !isNaN(r.value))
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : (a.createdAt || 0) - (b.createdAt || 0)));
+  const out = [];
+  for (let i = 1; i < rs.length; i++) {
+    const a = rs[i - 1], b = rs[i];
+    const diff = Number(b.value) - Number(a.value);
+    const days = Math.round((Date.parse(b.date) - Date.parse(a.date)) / 86400000);
+    out.push({ from: a, to: b, diff, days, valid: !b.reset && diff >= 0 && days > 0 });
+  }
+  return out;
+}
+
+/**
+ * Havi fogyasztás egy szolgáltatónál.
+ * Óraállásos mérésnél a leolvasásokból (napok arányában), egyébként a számlákon megadott mennyiségből
+ * (elszámolási időszak szerint szétosztva).
+ * @returns {{ byMonth: Map<string, number>, source: 'reading'|'quantity'|null }}
+ */
+export function consumptionByMonth(provider, readings, payments) {
+  const byMonth = new Map();
+  const add = (per, v) => byMonth.set(per, (byMonth.get(per) || 0) + v);
+  if (provider.metering === 'reading') {
+    const iv = readingIntervals(readings.filter((r) => r.providerId === provider.id)).filter((x) => x.valid);
+    if (iv.length) {
+      for (const x of iv) for (const [per, v] of spreadInterval(x.from.date, x.to.date, x.diff)) add(per, v);
+      return { byMonth, source: 'reading' };
+    }
+  }
+  const qp = payments.filter((p) => p.providerId === provider.id && p.quantity != null && p.quantity !== '' && !isNaN(p.quantity));
+  for (const p of qp) for (const [per, w] of coverageOf(p, provider)) add(per, Number(p.quantity) * w);
+  return { byMonth, source: qp.length ? 'quantity' : null };
+}
+
+/** Átlagos egységár (Ft / egység) azokra a hónapokra, ahol fogyasztás és (időarányos) költség is van. */
+export function unitPrice(provider, payments, byMonth, fromPeriod, toPeriod) {
+  const cost = new Map();
+  for (const p of payments) {
+    if (p.providerId !== provider.id) continue;
+    for (const [per, w] of coverageOf(p, provider)) cost.set(per, (cost.get(per) || 0) + Number(p.amount || 0) * w);
+  }
+  let c = 0, q = 0;
+  for (const [per, v] of byMonth) {
+    if (per < fromPeriod || per > toPeriod || !(v > 0) || !cost.get(per)) continue;
+    c += cost.get(per); q += v;
+  }
+  return q > 0 ? c / q : null;
+}
+
 // --- formázás ---
 const huf = new Intl.NumberFormat('hu-HU', { maximumFractionDigits: 0 });
 export function money(n) { return n == null || n === '' || isNaN(n) ? '–' : `${huf.format(Math.round(n))} Ft`; }

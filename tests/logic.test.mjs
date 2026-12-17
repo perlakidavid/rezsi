@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { newKeyContext, keyContextForEnvelope, encryptJson, decryptJson } from '../js/crypto.js';
 import { mergeData } from '../js/store.js';
-import { isDue, statusOf, dueDate, addMonths, overdueBefore, yearReport, coverageOf, coveringPayment, monthShare, nextDuePeriod } from '../js/domain.js';
+import { isDue, statusOf, dueDate, addMonths, overdueBefore, yearReport, coverageOf, coveringPayment, monthShare, nextDuePeriod, spreadInterval, readingIntervals, consumptionByMonth, unitPrice } from '../js/domain.js';
 import { sampleData } from '../js/sample.js';
 
 test('titkosítás oda-vissza, hibás jelszó elutasítva', async () => {
@@ -83,4 +83,49 @@ test('több hónapos számla: elszámolási időszak szerinti szétosztás', () 
   assert.equal(rep.byMonth[11], 0);
   assert.equal(Math.round(rep.byMonth[9] + rep.byMonth[10]), 12200);
   assert.equal(yearReport(2026, [water], [bill], []).byMonth[11], 12200);
+});
+
+test('fogyasztás: leolvasásokból napok arányában, mérőcsere kihagyva', () => {
+  // nov. 1 → dec. 1: teljesen novemberre esik
+  assert.deepEqual(spreadInterval('2026-11-01', '2026-12-01', 300), [['2026-11', 300]]);
+  // nov. 16 → dec. 16: 15 nap nov. + 15 nap dec.
+  const sp = spreadInterval('2026-11-16', '2026-12-16', 300);
+  assert.deepEqual(sp.map(([p, v]) => [p, Math.round(v)]), [['2026-11', 150], ['2026-12', 150]]);
+
+  const pv = { id: 'e', metering: 'reading', unit: 'kWh' };
+  const rd = [
+    { id: 'a', providerId: 'e', date: '2026-10-01', value: 1000 },
+    { id: 'b', providerId: 'e', date: '2026-11-01', value: 1250 },
+    { id: 'c', providerId: 'e', date: '2026-12-01', value: 20, reset: true }, // új óra
+    { id: 'd', providerId: 'e', date: '2027-01-01', value: 320 },
+  ];
+  const iv = readingIntervals(rd);
+  assert.deepEqual(iv.map((x) => x.valid), [true, false, true]);
+  const { byMonth, source } = consumptionByMonth(pv, rd, []);
+  assert.equal(source, 'reading');
+  assert.equal(byMonth.get('2026-10'), 250);
+  assert.equal(byMonth.has('2026-11'), false);
+  assert.equal(byMonth.get('2026-12'), 300);
+  // egységár: 250 kWh, okt. számla 15 000 Ft → 60 Ft/kWh
+  const pays = [{ providerId: 'e', period: '2026-10', amount: 15000 }];
+  assert.equal(unitPrice(pv, pays, byMonth, '2026-01', '2026-12'), 60);
+});
+
+test('fogyasztás: mennyiség a számláról, elszámolási időszak szerint', () => {
+  const water = { id: 'w', cycle: 'bimonthly', metering: 'quantity', unit: 'm³' };
+  const pays = [{ providerId: 'w', period: '2026-12', amount: 12000, quantity: 20, billFrom: '2026-10-01', billTo: '2026-11-30' },
+    { providerId: 'w', period: '2027-02', amount: 9000 }]; // általány: nincs mennyiség
+  const { byMonth, source } = consumptionByMonth(water, [], pays);
+  assert.equal(source, 'quantity');
+  assert.equal(Math.round(byMonth.get('2026-10') + byMonth.get('2026-11')), 20);
+  assert.equal(byMonth.size, 2);
+});
+
+test('összefésülés: ismeretlen (újabb verziós) gyűjtemény megmarad', () => {
+  const local = { schema: 1, properties: [], providers: [], payments: [], notes: [], readings: [], future: [{ id: 'x', updatedAt: 1 }] };
+  const remote = { schema: 1, properties: [], providers: [], payments: [], notes: [] }; // régi kliens: nincs readings
+  local.readings.push({ id: 'r1', updatedAt: 5 });
+  const m = mergeData(local, remote);
+  assert.deepEqual(m.readings.map((r) => r.id), ['r1']);
+  assert.deepEqual(m.future.map((r) => r.id), ['x']);
 });

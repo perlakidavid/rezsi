@@ -25,7 +25,7 @@ test('xlsx író: oda-vissza olvasható (szöveg, szám, dátum, ékezet, speci�
 test('export: munkalapok és összesítő a mintaadatból', async () => {
   const data = sampleData();
   const sheets = buildExportSheets(data);
-  assert.deepEqual(sheets.map((s) => s.name), ['Fizetések', 'Havi összesítő', 'Szolgáltatók']);
+  assert.deepEqual(sheets.map((s) => s.name), ['Fizetések', 'Havi összesítő', 'Szolgáltatók', 'Leolvasások']);
   const [pay, sum, prov] = sheets;
   const live = data.payments.filter((p) => !p.deleted);
   assert.equal(pay.rows.length, live.length);
@@ -40,7 +40,7 @@ test('export: munkalapok és összesítő a mintaadatból', async () => {
   // fizetések rendezése: legújabb hónap elöl
   assert.ok(pay.rows[0][0] >= pay.rows.at(-1)[0]);
   const wb = await readWorkbook(writeWorkbook(sheets).buffer);
-  assert.equal(wb.length, 3);
+  assert.equal(wb.length, 4);
 });
 
 test('export: törölt rekordok kimaradnak, törölt szolgáltató tétele jelölve', () => {

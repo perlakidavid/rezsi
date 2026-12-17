@@ -9,7 +9,7 @@ export function sampleData() {
   const P = (o) => ({ cycle: 'monthly', paymentMethod: 'transfer', active: true, since: '2025-01', ...o });
   const providers = [
     P({ id: 'pv-aram', propertyId: 'prop-otthon', name: 'Minta Áramszolgáltató Zrt.', category: 'Áram', dueDay: 15,
-      customerId: '1000123456', contractId: 'SZ-778899', meterIds: 'Mérő: 12345678',
+      customerId: '1000123456', contractId: 'SZ-778899', meterIds: 'Mérő: 12345678', metering: 'reading', unit: 'kWh',
       paymentMethod: 'portal', portalUrl: 'https://example.com/aram', passwordRef: 'Apple Jelszavak → Közös → Áram portál',
       phone: '+36 1 234 5678', notes: 'Egyetemes szolgáltatás, havi részszámla, éves elszámolás júniusban.' }),
     P({ id: 'pv-gaz', propertyId: 'prop-otthon', name: 'Példa Gázművek', category: 'Gáz', dueDay: 20,
@@ -57,6 +57,19 @@ export function sampleData() {
     }
   }
 
+  // villany: havi óraállás minden hónap 1-jén (kitalált), a víz általányos – mennyiség a számlán
+  const readings = [];
+  let meter = 23150;
+  const kwhSeason = [310, 280, 250, 210, 180, 170, 175, 180, 200, 240, 280, 320];
+  for (let i = 14; i >= 0; i--) {
+    const per = addMonths(now, -i);
+    readings.push({ id: `rd-aram-${per}`, providerId: 'pv-aram', date: `${per}-01`, value: meter, by: rnd() > 0.5 ? 'Péter' : 'Anna' });
+    meter += Math.round(kwhSeason[Number(per.slice(5)) - 1] * (0.9 + rnd() * 0.2));
+  }
+  for (const p of payments) if (p.providerId === 'pv-viz') p.quantity = Math.round(p.amount / 650);
+  const viz = providers.find((x) => x.id === 'pv-viz');
+  if (viz) { viz.metering = 'quantity'; viz.unit = 'm³'; }
+
   const notes = [
     { id: 'n-1', order: 1, title: 'Első lépések', body:
       'Ne ess pánikba, minden itt van. A havi áttekintőben látod, mi esedékes. Ami piros, az lejárt – azt fizesd először.\n' +
@@ -70,5 +83,5 @@ export function sampleData() {
       'Szerződések: dolgozószoba, kék dosszié.\nIngatlan papírok: széf.' },
   ];
 
-  return { schema: 1, properties, providers, payments, notes };
+  return { schema: 1, properties, providers, payments, notes, readings };
 }

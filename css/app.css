@@ -285,3 +285,11 @@ details summary { cursor: pointer; color: var(--accent); font-size: .85rem; marg
 .listed label.check small { margin-left: 4px; }
 .listed > small { display: block; margin-bottom: 8px; }
 @media (max-width: 520px) { .compare-grid { grid-template-columns: 1fr; } }
+
+/* ---------- fogyasztás ---------- */
+.item-side.side-stack { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
+.btn.small.read { font-size: .78rem; padding: 3px 9px; }
+.mini-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin: 4px 0 10px; }
+.mini-stats > div { display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; }
+.mini-stats b { font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+.bad-text { color: var(--bad); }

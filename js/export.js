@@ -1,6 +1,6 @@
 // Excel export: az app adataiból munkalapok összeállítása (tiszta függvény, tesztelhető).
 
-import { CYCLES, METHODS, MONTHS_SHORT, isPaid, parsePeriod } from './domain.js';
+import { CYCLES, METHODS, MONTHS_SHORT, isPaid, parsePeriod, defaultUnit, readingIntervals } from './domain.js';
 
 const live = (arr) => (arr || []).filter((r) => !r.deleted);
 const cmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
@@ -26,6 +26,7 @@ export function buildExportSheets(data) {
       p.period, provProp(p.providerId), provName(p.providerId), provById.get(p.providerId)?.category || '',
       Number(p.amount || 0), isPaid(p) ? 'Fizetve' : 'Nyitott', isPaid(p) ? p.paidAt || '' : '', isPaid(p) ? p.paidBy || '' : '',
       p.invoiceNo || '', p.billFrom || '', p.billTo || '', p.label || '', p.note || '',
+      p.quantity != null && p.quantity !== '' ? Number(p.quantity) : '',
     ]);
   const paySheet = {
     name: 'Fizetések',
@@ -34,7 +35,7 @@ export function buildExportSheets(data) {
       { header: 'Kategória', width: 16 }, { header: 'Összeg', width: 13, type: 'money' }, { header: 'Állapot', width: 9 },
       { header: 'Fizetés dátuma', width: 13, type: 'date' }, { header: 'Ki fizette', width: 11 }, { header: 'Számlaszám', width: 18 },
       { header: 'Időszak -tól', width: 12, type: 'date' }, { header: 'Időszak -ig', width: 12, type: 'date' },
-      { header: 'Címke', width: 12 }, { header: 'Megjegyzés', width: 30 },
+      { header: 'Címke', width: 12 }, { header: 'Megjegyzés', width: 30 }, { header: 'Mennyiség', width: 11 },
     ],
     rows: payRows,
   };
@@ -90,5 +91,32 @@ export function buildExportSheets(data) {
     ]),
   };
 
-  return [paySheet, sumSheet, provSheet];
+  // 4) Leolvasások – csak ha van
+  const readings = live(data.readings);
+  const sheets = [paySheet, sumSheet, provSheet];
+  if (readings.length) {
+    const rows = [];
+    const byProv = new Map();
+    for (const r of readings) { if (!byProv.has(r.providerId)) byProv.set(r.providerId, []); byProv.get(r.providerId).push(r); }
+    for (const [pid, list] of byProv) {
+      const iv = new Map(readingIntervals(list).map((x) => [x.to.id, x]));
+      const pv = provById.get(pid);
+      for (const r of [...list].sort((a, b) => cmp(b.date, a.date))) {
+        const x = iv.get(r.id);
+        rows.push([r.date, provProp(pid), provName(pid), Number(r.value), pv?.unit || defaultUnit(pv?.category),
+          x && x.valid ? x.diff : '', x && x.valid ? x.days : '', r.reset ? 'igen' : '', r.by || '', r.note || '']);
+      }
+    }
+    rows.sort((a, b) => cmp(a[1], b[1]) || cmp(a[2], b[2]) || cmp(b[0], a[0]));
+    sheets.push({
+      name: 'Leolvasások',
+      columns: [
+        { header: 'Dátum', width: 12, type: 'date' }, { header: 'Ingatlan', width: 16 }, { header: 'Szolgáltató', width: 24 },
+        { header: 'Óraállás', width: 12 }, { header: 'Egység', width: 7 }, { header: 'Fogyasztás', width: 11 },
+        { header: 'Napok', width: 7 }, { header: 'Mérőcsere', width: 9 }, { header: 'Rögzítette', width: 11 }, { header: 'Megjegyzés', width: 30 },
+      ],
+      rows,
+    });
+  }
+  return sheets;
 }

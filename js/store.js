@@ -8,13 +8,13 @@
 import { newKeyContext, keyContextForEnvelope, encryptJson, decryptJson, isEnvelope } from './crypto.js';
 import { GitHubFile, ConflictError } from './github.js';
 
-export const COLLECTIONS = ['properties', 'providers', 'payments', 'notes'];
+export const COLLECTIONS = ['properties', 'providers', 'payments', 'notes', 'readings'];
 const LS_CONFIG = 'rezsi.config';
 const LS_CACHE = 'rezsi.cache';
 const IDB_NAME = 'rezsi';
 
 export function emptyData() {
-  return { schema: 1, properties: [], providers: [], payments: [], notes: [] };
+  return { schema: 1, properties: [], providers: [], payments: [], notes: [], readings: [] };
 }
 
 export function uid() {
@@ -26,7 +26,9 @@ export function mergeData(local, remote) {
   if (!remote) return structuredClone(local);
   if (!local) return structuredClone(remote);
   const out = { schema: Math.max(local.schema || 1, remote.schema || 1) };
-  for (const c of COLLECTIONS) {
+  // előre-kompatibilis: az ismeretlen (újabb verzióban bevezetett) gyűjteményeket is megtartjuk
+  const extra = [local, remote].flatMap((d) => Object.keys(d).filter((k) => Array.isArray(d[k]) && !COLLECTIONS.includes(k)));
+  for (const c of [...COLLECTIONS, ...new Set(extra)]) {
     const map = new Map();
     for (const r of remote[c] || []) map.set(r.id, r);
     for (const r of local[c] || []) {
@@ -230,7 +232,7 @@ export class Store {
     const now = Date.now();
     const item = { ...rec, id: rec.id || uid(), updatedAt: now };
     if (!item.createdAt) item.createdAt = now;
-    const arr = this.data[coll];
+    const arr = (this.data[coll] ||= []);
     const i = arr.findIndex((r) => r.id === item.id);
     if (i >= 0) arr[i] = item; else arr.push(item);
     await this.changed();
@@ -240,7 +242,7 @@ export class Store {
   /** Több rekord egyszerre (import). Meglévő id esetén a régi mezők megmaradnak, az újak felülírják. */
   async bulkUpsert(coll, recs) {
     const now = Date.now();
-    const arr = this.data[coll];
+    const arr = (this.data[coll] ||= []);
     const index = new Map(arr.map((r, i) => [r.id, i]));
     for (const rec of recs) {
       const i = index.get(rec.id);
@@ -252,7 +254,7 @@ export class Store {
   }
 
   async remove(coll, id) {
-    const arr = this.data[coll];
+    const arr = (this.data[coll] ||= []);
     const i = arr.findIndex((r) => r.id === id);
     if (i >= 0) arr[i] = { id, deleted: true, updatedAt: Date.now() };
     await this.changed();
@@ -271,7 +273,7 @@ export class Store {
       // a meglévő, újban nem szereplő rekordokat sírkővel töröljük, hogy a szinkron is törölje
       for (const c of COLLECTIONS) {
         const keep = new Set(stamped[c].map((r) => r.id));
-        for (const r of this.data[c]) if (!keep.has(r.id)) stamped[c].push({ id: r.id, deleted: true, updatedAt: now });
+        for (const r of this.data[c] || []) if (!keep.has(r.id)) stamped[c].push({ id: r.id, deleted: true, updatedAt: now });
       }
       this.data = stamped;
     }

@@ -4,6 +4,7 @@ import {
   addMonths, currentPeriod, periodLabel, todayISO, isDue, dueDate, statusOf,
   overdueBefore, expectedAmount, money, shortDate, yearReport, isPaid, openInvoices, billingLabel, coveredNearby,
   coveringPayment, nextDuePeriod, monthShare, monthTotalAccrual,
+  METERING, defaultUnit, qty, readingIntervals, consumptionByMonth, unitPrice,
 } from './domain.js';
 import { sampleData } from './sample.js';
 import { isEnvelope } from './crypto.js';
@@ -353,6 +354,115 @@ function compareCard(period, now, prev, year) {
     </section>`;
 }
 
+// ------------------------------------------------------------------ fogyasztás
+const unitOf = (pv) => pv?.unit || defaultUnit(pv?.category);
+const readingsOf = (pvId) => store.list('readings').filter((r) => r.providerId === pvId)
+  .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.createdAt || 0) - (a.createdAt || 0)));
+const parseNum = (v) => (v == null || String(v).trim() === '' ? null : Number(String(v).replace(/\s/g, '').replace(',', '.')));
+
+function openReadingDialog({ providerId, readingId }) {
+  const existing = readingId ? store.get('readings', readingId) : null;
+  const pv = store.get('providers', existing?.providerId || providerId);
+  if (!pv) return;
+  const unit = unitOf(pv);
+  const others = readingsOf(pv.id).filter((r) => r.id !== existing?.id);
+  const dlg = openDialog(`
+    <form class="form" id="reading-form">
+      <h2>${existing ? 'Leolvasás módosítása' : 'Óraállás rögzítése'}</h2>
+      <p><b>${h(pv.name)}</b><br><span class="muted">${h(propName(pv.propertyId))}${pv.meterIds ? ' · ' + h(pv.meterIds) : ''}</span></p>
+      <div class="row">
+        <label>Leolvasás napja<input type="date" name="date" value="${h(existing?.date || todayISO())}" required></label>
+        <label>Óraállás (${h(unit || 'egység')})<input name="value" inputmode="decimal" value="${h(existing?.value ?? '')}" required autocomplete="off"></label>
+      </div>
+      <p class="muted small reading-hint"></p>
+      <label class="check"><input type="checkbox" name="reset" ${existing?.reset ? 'checked' : ''}> Mérőcsere – ez az új óra kezdőállása</label>
+      <label>Megjegyzés<input name="note" value="${h(existing?.note || '')}" placeholder="pl. bediktálva a portálon"></label>
+      <div class="actions">
+        ${existing ? '<button type="button" class="btn danger" data-act="delete">Törlés</button>' : ''}
+        <span class="spacer"></span>
+        <button type="button" class="btn" data-act="cancel">Mégse</button>
+        <button class="btn primary">Mentés</button>
+      </div>
+    </form>`);
+  const form = $('#reading-form', dlg);
+  const hint = $('.reading-hint', dlg);
+  const prevOf = () => others.find((r) => r.date <= form.date.value) || null;
+  const update = () => {
+    const prev = prevOf();
+    const v = parseNum(form.value.value);
+    if (!prev) { hint.textContent = 'Ez lesz az első leolvasás – a fogyasztás a következőtől számolható.'; return; }
+    const base = `Előző: ${qty(Number(prev.value), unit)} (${shortDate(prev.date)})`;
+    if (v == null || isNaN(v)) { hint.textContent = base; return; }
+    const diff = v - Number(prev.value);
+    const days = Math.round((Date.parse(form.date.value) - Date.parse(prev.date)) / 86400000);
+    hint.innerHTML = form.reset.checked ? `${h(base)} · mérőcsere: nem számolunk különbséget`
+      : diff < 0 ? `${h(base)} · <b class="bad-text">kevesebb, mint az előző!</b> Elírás, vagy mérőcsere?`
+        : `${h(base)} · fogyasztás: <b>${qty(diff, unit)}</b>${days > 0 ? ` ${days} nap alatt (${qty(diff / days, unit)}/nap)` : ''}`;
+  };
+  for (const n of ['date', 'value', 'reset']) form[n].addEventListener('input', update);
+  update();
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const v = parseNum(form.value.value);
+    if (v == null || isNaN(v) || v < 0) { alert('Adj meg egy érvényes óraállást.'); return; }
+    const prev = prevOf();
+    if (prev && !form.reset.checked && v < Number(prev.value)
+      && !confirm('Az óraállás kevesebb, mint az előző leolvasás. Mégis mented? (Mérőcserénél pipáld be a „Mérőcsere” mezőt.)')) return;
+    await store.upsert('readings', {
+      ...(existing || {}), providerId: pv.id, date: form.date.value, value: v, reset: form.reset.checked,
+      note: form.note.value.trim(), by: existing?.by || store.config.deviceName || '',
+    });
+    dlg.close();
+  });
+  dlg.addEventListener('click', async (e) => {
+    const act = e.target.dataset?.act;
+    if (act === 'cancel') dlg.close();
+    if (act === 'delete' && confirm('Törlöd ezt a leolvasást?')) { await store.remove('readings', existing.id); dlg.close(); }
+  });
+}
+
+/** Fogyasztás kártya a szolgáltató adatlapján. */
+function consumptionCard(pv, payments) {
+  if (!pv.metering) return '';
+  const unit = unitOf(pv);
+  const readings = readingsOf(pv.id);
+  const { byMonth, source } = consumptionByMonth(pv, readings, payments);
+  const now = currentPeriod();
+  const from12 = addMonths(now, -12);
+  const last12 = [...byMonth].filter(([per]) => per >= from12 && per < now);
+  const avg = last12.length ? last12.reduce((s, [, v]) => s + v, 0) / last12.length : null;
+  const price = unitPrice(pv, payments, byMonth, from12, now);
+  const months = Array.from({ length: 12 }, (_, i) => addMonths(now, -i)).filter((per) => byMonth.has(per) || byMonth.has(addMonths(per, -12)));
+  const iv = new Map(readingIntervals(readings).map((x) => [x.to.id, x]));
+  const last = readings[0];
+  return `
+    <section class="card">
+      <div class="title-row"><h2>Fogyasztás <small class="muted">· ${h(unit)}</small></h2>
+        ${pv.metering === 'reading' ? `<button class="btn small" data-action="reading" data-provider="${h(pv.id)}">+ Leolvasás</button>` : ''}</div>
+      <div class="mini-stats">
+        ${pv.metering === 'reading' ? `<div><span class="stat-label">Utolsó óraállás</span><b>${last ? qty(Number(last.value), unit) : '–'}</b><small class="muted">${last ? shortDate(last.date) : 'még nincs'}</small></div>` : ''}
+        <div><span class="stat-label">Havi átlag (12 hó)</span><b>${avg != null ? qty(avg, unit) : '–'}</b></div>
+        <div><span class="stat-label">Átlagos egységár</span><b>${price ? `${money(price)}/${h(unit)}` : '–'}</b><small class="muted">időarányosan</small></div>
+      </div>
+      ${months.length ? `<table class="table">
+        <thead><tr><th>Hónap</th><th class="num">Fogyasztás</th><th class="num">Egy éve</th></tr></thead>
+        <tbody>${months.map((per) => `<tr><td>${periodLabel(per)}</td><td class="num">${byMonth.has(per) ? qty(byMonth.get(per), unit) : '–'}</td>
+          <td class="num muted">${byMonth.has(addMonths(per, -12)) ? qty(byMonth.get(addMonths(per, -12)), unit) : '–'}</td></tr>`).join('')}</tbody></table>`
+        : `<p class="muted">${pv.metering === 'reading'
+          ? 'Rögzíts legalább két leolvasást – a fogyasztást a kettő különbségéből számolom, napok arányában szétosztva a hónapokra.'
+          : 'A számla rögzítésekor add meg a számlázott mennyiséget – abból készül a havi fogyasztás.'}</p>`}
+      ${source === 'quantity' && pv.metering === 'reading' ? '<p class="muted small">Még nincs elég leolvasás, ezért a számlákon megadott mennyiséget mutatom.</p>' : ''}
+      ${pv.metering === 'reading' && readings.length ? `<details ${readings.length <= 6 ? 'open' : ''}><summary>Leolvasások (${readings.length})</summary>
+        <table class="table"><thead><tr><th>Dátum</th><th class="num">Óraállás</th><th class="num">Fogyasztás</th></tr></thead>
+        <tbody>${readings.map((r) => {
+          const x = iv.get(r.id);
+          const d = r.reset ? '<small class="muted">mérőcsere</small>' : x ? (x.valid ? `${qty(x.diff, unit)}<br><small class="muted">${x.days} nap · ${qty(x.diff / x.days, unit)}/nap</small>` : '<small class="bad-text">hibás?</small>') : '<small class="muted">első</small>';
+          return `<tr data-action="reading-edit" data-id="${h(r.id)}" class="clickable"><td>${shortDate(r.date)} ${r.date.slice(0, 4)}${r.by ? `<br><small class="muted">${h(r.by)}</small>` : ''}${r.note ? ` <span title="${h(r.note)}">📝</span>` : ''}</td>
+            <td class="num">${qty(Number(r.value), unit)}</td><td class="num">${d}</td></tr>`;
+        }).join('')}</tbody></table></details>` : ''}
+    </section>`;
+}
+
 /** "okt.–nov." jellegű rövid időszak-címke egy tétel elszámolási időszakából. */
 function shortRange(p) {
   const mo = (d) => MONTHS_SHORT[Number(d.slice(5, 7)) - 1] + '.';
@@ -380,7 +490,19 @@ function itemRow({ pv, status, pays, cover }) {
     const share = monthShare(pv, ui.month, all);
     amountTxt = share.amount ? `havi ~${money(share.amount)}` : '';
   } else if (exp && !pays.length) amountTxt = `~${money(exp)}${multi ? ` / ${step} hónap` : ''}`;
-  const sub = [pv.category, multi ? CYCLES[pv.cycle].label.toLowerCase() : '',
+  let usage = '';
+  let readBtn = '';
+  if (pv.metering) {
+    const unit = unitOf(pv);
+    const { byMonth } = consumptionByMonth(pv, store.list('readings'), all);
+    if (byMonth.get(ui.month) > 0) usage = `${qty(byMonth.get(ui.month), unit)}`;
+    if (pv.metering === 'reading' && ui.month <= currentPeriod()) {
+      const r = readingsOf(pv.id).find((x) => x.date.slice(0, 7) === ui.month);
+      if (r) usage = [usage, `óraállás ${qty(Number(r.value), unit)}`].filter(Boolean).join(', ');
+      else readBtn = `<button class="btn small read" data-action="reading" data-provider="${h(pv.id)}" title="Havi óraállás rögzítése">📟 Leolvasás</button>`;
+    }
+  }
+  const sub = [pv.category, multi ? CYCLES[pv.cycle].label.toLowerCase() : '', usage,
     !['paid', 'unpaid', 'none', 'covered'].includes(status) ? `határidő ${shortDate(dueDate(pv, ui.month))}` : '',
     amountTxt, quiet ? '' : METHODS[pv.paymentMethod]].filter(Boolean).map(h).join(' · ');
   const paidSum = paid.reduce((s, p) => s + Number(p.amount || 0), 0);
@@ -409,7 +531,7 @@ function itemRow({ pv, status, pays, cover }) {
         <div class="item-title">${status === 'paid' ? '<span class="tick">✓</span> ' : ''}${h(pv.name)} ${badge}</div>
         <div class="item-sub">${sub}</div>
       </a>
-      <div class="item-side">${side}</div>
+      <div class="item-side ${readBtn ? 'side-stack' : ''}">${side}${readBtn}</div>
     </div>`;
 }
 
@@ -461,6 +583,8 @@ function openPayDialog({ providerId, period, paymentId, markPaid = false, fixedP
         </div>
         <small class="muted bill-hint">${!existing && billFromInit ? prefillHint : ''}</small>
       </fieldset>
+      <label class="qty-field">Számlázott mennyiség (<span class="qty-unit">${h(unitOf(pv) || 'egység')}</span>)
+        <input name="quantity" inputmode="decimal" value="${h(existing?.quantity ?? '')}" placeholder="nem kötelező – pl. általánynál üresen hagyható" autocomplete="off"></label>
       <label class="check"><input type="checkbox" name="paid" ${paidNow ? 'checked' : ''}> Kifizetve</label>
       <div class="paid-fields">
         <div class="row">
@@ -506,6 +630,13 @@ function openPayDialog({ providerId, period, paymentId, markPaid = false, fixedP
   form.paid.addEventListener('change', toggle);
   for (const n of ['paidAt', 'billTo']) form[n].addEventListener('change', syncPeriod);
   form.period.addEventListener('input', () => { periodManual = true; syncPeriod(); });
+  const qtoggle = () => {
+    const cur = store.get('providers', form.providerId?.value || pid);
+    $('.qty-field', dlg).hidden = !cur?.metering && !(existing?.quantity != null && existing?.quantity !== '');
+    $('.qty-unit', dlg).textContent = unitOf(cur) || 'egység';
+  };
+  qtoggle();
+  form.providerId?.addEventListener('change', qtoggle);
   form.providerId?.addEventListener('change', () => {
     if (form.billFrom.value) return;
     const nb = nextBillFrom(form.providerId.value);
@@ -522,12 +653,15 @@ function openPayDialog({ providerId, period, paymentId, markPaid = false, fixedP
     if (invoiceNo && !existing && store.list('payments').some((p) => p.providerId === providerIdFinal && p.invoiceNo === invoiceNo)
       && !confirm('Ezzel a számlaszámmal már van rögzített tétel ennél a szolgáltatónál. Mégis rögzíted?')) return;
     const paid = !!f.paid;
+    const quantity = parseNum(f.quantity);
+    if (quantity != null && (isNaN(quantity) || quantity < 0)) { alert('A mennyiség nem érvényes szám.'); return; }
     await store.upsert('payments', {
       ...(existing || {}),
       ...(existing?.source === 'excel' ? { editedInApp: true } : {}),
       providerId: providerIdFinal, period: f.period, periodManual, amount: Number(f.amount),
       paid, paidAt: paid ? (f.paidAt || null) : null, paidBy: paid ? (f.paidBy || '').trim() : '',
       invoiceNo, billFrom: f.billFrom || null, billTo: f.billTo || null, label: (f.label || '').trim(), note: (f.note || '').trim(),
+      quantity,
     });
     dlg.close();
   });
@@ -624,7 +758,7 @@ function viewProvider(id) {
       ${url ? plainField('Online portál', `<a href="${h(url)}" target="_blank" rel="noopener">${h(url)}</a>`) : ''}
       ${pv.passwordRef ? plainField('Belépés', `🔑 ${h(pv.passwordRef)}`) : ''}
       ${!payments.some((p) => p.period === ui.month) && isDue(pv, ui.month)
-        ? `<button class="btn pay wide" data-action="pay" data-provider="${h(id)}" data-period="${ui.month}">${periodLabel(ui.month)} – Fizetve</button>` : ''}
+        ? `<button class="btn pay wide" data-action="pay" data-provider="${h(id)}" data-period="${ui.month}">✓ Kifizettem – ${periodLabel(ui.month)}</button>` : ''}
     </section>
     <section class="card">
       <h2>Azonosítók</h2>
@@ -641,6 +775,8 @@ function viewProvider(id) {
       ${plainField('Megjegyzés', pv.notes ? nl2br(pv.notes) : '')}
     </section>` : ''}
     </div>
+    <div>
+    ${consumptionCard(pv, payments)}
     <section class="card">
       <div class="title-row"><h2>Számlák, fizetések <small class="muted">· ${year}: ${money(ytd)}</small></h2>
         <button class="btn small" data-action="pay" data-free="1" data-provider="${h(id)}" data-period="${ui.month}">+ Új</button></div>
@@ -650,10 +786,10 @@ function viewProvider(id) {
           <tr data-action="pay-edit" data-id="${h(p.id)}" class="clickable">
             <td>${periodLabel(p.period)}${[p.label, p.invoiceNo, billingLabel(p)].filter(Boolean).length
               ? `<br><small class="muted">${[p.label, p.invoiceNo, billingLabel(p)].filter(Boolean).map(h).join(' · ')}</small>` : ''}</td>
-            <td class="num">${money(p.amount)}</td>
+            <td class="num">${money(p.amount)}${p.quantity != null && p.quantity !== '' ? `<br><small class="muted">${qty(Number(p.quantity), unitOf(pv))}</small>` : ''}</td>
             <td>${isPaid(p) ? `${p.paidAt ? shortDate(p.paidAt) : '✓'}${p.paidBy ? ' · ' + h(p.paidBy) : ''}` : '<span class="badge unpaid">nyitott</span>'}${p.note ? ` <span title="${h(p.note)}">📝</span>` : ''}</td>
           </tr>`).join('')}</tbody></table>` : '<p class="muted">Még nincs rögzített fizetés.</p>'}
-    </section></div>`;
+    </section></div></div>`;
 }
 
 function viewProviderForm(id) {
@@ -682,6 +818,15 @@ function viewProviderForm(id) {
         <label>Fix összeg (Ft)<input name="expectedAmount" type="number" min="0" inputmode="numeric" value="${v('expectedAmount')}" placeholder="változó"></label>
         <label>Fizetés módja<select name="paymentMethod">${Object.entries(METHODS).map(([k, l]) => `<option value="${k}" ${sel(k === pv.paymentMethod)}>${l}</option>`).join('')}</select></label>
       </div>
+      <fieldset class="billing">
+        <legend>Fogyasztás mérése</legend>
+        <div class="row">
+          <label>Mérés módja<select name="metering">${Object.entries(METERING).map(([k, l]) => `<option value="${k}" ${sel(k === (pv.metering || ''))}>${l}</option>`).join('')}</select></label>
+          <label class="unit-field">Mértékegység<input name="unit" value="${v('unit')}" placeholder="${h(defaultUnit(pv.category) || 'pl. kWh')}" list="unit-list">
+            <datalist id="unit-list"><option value="kWh"><option value="m³"><option value="GJ"></datalist></label>
+        </div>
+        <small class="metering-hint"></small>
+      </fieldset>
       <label>Kedvezményezett neve<input name="beneficiary" value="${v('beneficiary')}"></label>
       <label>Bankszámlaszám<input name="bankAccount" value="${v('bankAccount')}" inputmode="numeric" placeholder="12345678-12345678-12345678"></label>
       <label>Közlemény<input name="reference" value="${v('reference')}"></label>
@@ -712,6 +857,19 @@ function bindProviderForm(id) {
   const toggle = () => { form.querySelector('.start-month').hidden = ['monthly', 'irregular'].includes(form.cycle.value); };
   form.cycle.addEventListener('change', toggle);
   toggle();
+  const mhints = {
+    '': 'Ha szeretnéd követni a fogyasztást (kWh, m³), válassz mérési módot.',
+    reading: 'Pl. villany: havonta rögzíted az óraállást, a fogyasztást az app számolja. Az áttekintőn megjelenik egy „📟 Leolvasás” gomb.',
+    quantity: 'Pl. víz: a számla rögzítésekor megadhatod a számlázott mennyiséget (általánynál üresen hagyható).',
+  };
+  const mtoggle = () => {
+    form.querySelector('.unit-field').hidden = !form.metering.value;
+    form.querySelector('.metering-hint').textContent = mhints[form.metering.value] || '';
+    form.unit.placeholder = defaultUnit(form.category.value) || 'pl. kWh';
+  };
+  form.metering.addEventListener('change', mtoggle);
+  form.category.addEventListener('input', mtoggle);
+  mtoggle();
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const f = Object.fromEntries(new FormData(form));
@@ -723,6 +881,8 @@ function bindProviderForm(id) {
       expectedAmount: f.expectedAmount ? Number(f.expectedAmount) : null,
       dueDay: f.dueDay ? Number(f.dueDay) : null,
       startMonth: Number(f.startMonth || 1),
+      metering: f.metering || '',
+      unit: f.metering ? ((f.unit || '').trim() || defaultUnit(f.category)) : (old.unit || ''),
     };
     const saved = await store.upsert('providers', rec);
     location.hash = `#/szolgaltato/${saved.id}`;
@@ -734,6 +894,7 @@ function bindProviderForm(id) {
       : 'Biztosan törlöd?';
     if (!confirm(msg)) return;
     for (const p of store.list('payments').filter((x) => x.providerId === id)) await store.remove('payments', p.id);
+    for (const r of store.list('readings').filter((x) => x.providerId === id)) await store.remove('readings', r.id);
     await store.remove('providers', id);
     location.hash = '#/szolgaltatok';
   });
@@ -1123,6 +1284,8 @@ document.addEventListener('click', async (e) => {
     case 'month-today': ui.month = currentPeriod(); render(); break;
     case 'filter': ui.property = el.dataset.id; render(); break;
     case 'accrual': ui.accrual = el.dataset.on === '1'; render(); break;
+    case 'reading': openReadingDialog({ providerId: el.dataset.provider }); break;
+    case 'reading-edit': openReadingDialog({ readingId: el.dataset.id }); break;
     case 'pay': openPayDialog({ providerId: el.dataset.provider, period: el.dataset.period, fixedPeriod: el.dataset.free !== '1' }); break;
     case 'pay-edit': openPayDialog({ paymentId: el.dataset.id, markPaid: el.dataset.mark === '1' }); break;
     case 'goto': location.hash = el.dataset.href; break;
@@ -1218,7 +1381,7 @@ window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); }
 window.addEventListener('online', () => store.sync());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') store.sync(); });
 
-const APP_VERSION = '0.5.1';
+const APP_VERSION = '0.6.0';
 
 (async () => {
   await store.tryAutoUnlock();
