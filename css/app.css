@@ -271,3 +271,17 @@ details summary { cursor: pointer; color: var(--accent); font-size: .85rem; marg
 .item.status-none { opacity: .6; }
 .badge.none { background: transparent; border: 1px dashed var(--border); color: var(--muted); }
 .badge.covered { background: var(--good-bg); color: var(--good); }
+
+/* ---------- összehasonlítás, mindig listázott ---------- */
+.compare h2 small { font-weight: 400; font-size: .8rem; }
+.compare-now { margin: 0 0 10px; }
+.compare-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.compare-cell { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+.compare-cell .stat-value small { font-size: .7rem; font-weight: 400; }
+.delta { display: inline-block; margin-top: 4px; font-size: .82rem; font-weight: 600; }
+.delta.up { color: var(--bad); }
+.delta.down { color: var(--good); }
+.listed label.check { margin-bottom: 6px; }
+.listed label.check small { margin-left: 4px; }
+.listed > small { display: block; margin-bottom: 8px; }
+@media (max-width: 520px) { .compare-grid { grid-template-columns: 1fr; } }

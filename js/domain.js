@@ -84,6 +84,88 @@ export function statusOf(provider, period, payments, today = todayISO()) {
   return diff <= 5 ? 'soon' : 'due';
 }
 
+// --- több hónapos (két-/háromhavi) számlák: elszámolási időszak szerinti szétosztás ---
+const daysInMonth = (y, m) => new Date(y, m, 0).getDate();
+const isoOk = (d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d);
+
+/** Esedékes időszak az adott hónapban élő szolgáltatónál (since/until/active). */
+export function isActiveIn(provider, period) {
+  if (provider.active === false) return false;
+  if (provider.since && period < provider.since) return false;
+  if (provider.until && period > provider.until) return false;
+  return true;
+}
+
+/**
+ * Mely hónapokra vonatkozik egy fizetés, súlyokkal (összegük 1).
+ * - Ha az elszámolási időszak legalább ~45 nap: napok arányában szétosztva a hónapokra.
+ * - Különben, ha a szolgáltató két-/háromhavi stb.: a fizetés hónapjával végződő `ciklus` hónapra egyenlően.
+ * - Különben: a fizetés hónapja.
+ * @returns {Array<[string, number]>}
+ */
+export function coverageOf(payment, provider) {
+  const { billFrom: bf, billTo: bt } = payment;
+  if (isoOk(bf) && isoOk(bt) && bt >= bf && (new Date(bt) - new Date(bf)) / 86400000 >= 45) {
+    const a = bf.slice(0, 7), b = bt.slice(0, 7);
+    const out = [];
+    for (let per = a; per <= b && out.length < 36; per = addMonths(per, 1)) {
+      const { y, m } = parsePeriod(per);
+      const from = per === a ? Number(bf.slice(8, 10)) : 1;
+      const to = per === b ? Number(bt.slice(8, 10)) : daysInMonth(y, m);
+      out.push([per, Math.max(0, to - from + 1)]);
+    }
+    const total = out.reduce((s, [, d]) => s + d, 0) || 1;
+    return out.map(([per, d]) => [per, d / total]);
+  }
+  const step = provider ? stepOf(provider) : 1;
+  if (step <= 1) return [[payment.period, 1]];
+  return Array.from({ length: step }, (_, i) => [addMonths(payment.period, -(step - 1 - i)), 1 / step]);
+}
+
+/** Az a (más hónapban rögzített) fizetett tétel, amelynek az időszaka lefedi ezt a hónapot. */
+export function coveringPayment(provider, period, payments) {
+  if (stepOf(provider) <= 1) {
+    // havi szolgáltatónál csak a hosszú elszámolási időszakú (pl. éves) tétel számít
+    return payments.find((p) => p.providerId === provider.id && isPaid(p) && p.period !== period
+      && coverageOf(p, null).some(([per]) => per === period)) || null;
+  }
+  return payments.find((p) => p.providerId === provider.id && isPaid(p) && p.period !== period
+    && coverageOf(p, provider).some(([per]) => per === period)) || null;
+}
+
+/** A következő esedékes hónap (max. 12 hónapon belül). */
+export function nextDuePeriod(provider, period) {
+  for (let i = 1; i <= 12; i++) { const p = addMonths(period, i); if (isDue(provider, p)) return p; }
+  return null;
+}
+
+/**
+ * Időarányos havi összeg egy szolgáltatóra: a rögzített tételek erre a hónapra eső része;
+ * ha nincs ilyen, a várható összeg / ciklus hossza (becslés).
+ */
+export function monthShare(provider, period, payments) {
+  let amount = 0, hit = false;
+  for (const p of payments) {
+    if (p.providerId !== provider.id) continue;
+    for (const [per, w] of coverageOf(p, provider)) if (per === period) { amount += Number(p.amount || 0) * w; hit = true; }
+  }
+  if (hit) return { amount, estimated: false };
+  const step = stepOf(provider);
+  if (!step || !isActiveIn(provider, period)) return { amount: 0, estimated: false };
+  const exp = expectedAmount(provider, payments);
+  return exp ? { amount: exp / step, estimated: true } : { amount: 0, estimated: false };
+}
+
+/** Időarányos (becsült) havi összesen több szolgáltatóra. */
+export function monthTotalAccrual(providers, period, payments) {
+  let amount = 0, estimated = false;
+  for (const pv of providers) {
+    const r = monthShare(pv, period, payments);
+    amount += r.amount; estimated ||= r.estimated && r.amount > 0;
+  }
+  return { amount, estimated };
+}
+
 export const STATUS_LABEL = {
   paid: 'Fizetve', unpaid: 'Nyitott számla', overdue: 'Lejárt', soon: 'Hamarosan esedékes', due: 'Esedékes', none: '',
 };
@@ -137,17 +219,24 @@ export function shortDate(iso) {
 }
 
 // --- kimutatások ---
-export function yearReport(year, providers, payments, properties) {
+/** @param opts {accrual?: boolean} accrual = időarányosan (elszámolási időszak szerint szétosztva) */
+export function yearReport(year, providers, payments, properties, { accrual = false } = {}) {
   const provById = new Map(providers.map((p) => [p.id, p]));
-  const pays = payments.filter((p) => p.period.startsWith(`${year}-`));
+  const y = `${year}-`;
+  const pieces = [];
+  for (const p of payments) {
+    const parts = accrual ? coverageOf(p, provById.get(p.providerId)) : [[p.period, 1]];
+    const inYear = parts.filter(([per]) => per.startsWith(y));
+    if (inYear.length) pieces.push({ p, parts: inYear });
+  }
   const byMonth = Array(12).fill(0);
   const byProperty = new Map();
   const byCategory = new Map();
   const byProvider = new Map();
-  for (const p of pays) {
-    const amt = Number(p.amount || 0);
+  for (const { p, parts } of pieces) {
+    const amt = parts.reduce((s, [, w]) => s + Number(p.amount || 0) * w, 0);
     const prov = provById.get(p.providerId);
-    byMonth[parsePeriod(p.period).m - 1] += amt;
+    for (const [per, w] of parts) byMonth[parsePeriod(per).m - 1] += Number(p.amount || 0) * w;
     const propName = properties.find((x) => x.id === prov?.propertyId)?.name || 'Egyéb';
     byProperty.set(propName, (byProperty.get(propName) || 0) + amt);
     const cat = prov?.category || 'Egyéb';

@@ -3,6 +3,7 @@ import {
   CATEGORIES, CYCLES, METHODS, MONTHS, MONTHS_SHORT, STATUS_LABEL,
   addMonths, currentPeriod, periodLabel, todayISO, isDue, dueDate, statusOf,
   overdueBefore, expectedAmount, money, shortDate, yearReport, isPaid, openInvoices, billingLabel, coveredNearby,
+  coveringPayment, nextDuePeriod, monthShare, monthTotalAccrual,
 } from './domain.js';
 import { sampleData } from './sample.js';
 import { isEnvelope } from './crypto.js';
@@ -19,6 +20,7 @@ const ui = {
   month: currentPeriod(),
   property: null, // null = alapértelmezett (lakóingatlan)
   year: new Date().getFullYear(),
+  accrual: false, // kimutatás: időarányosan (elszámolási időszak szerint)
 };
 
 // ------------------------------------------------------------------ router
@@ -223,15 +225,20 @@ function viewOverview() {
   const period = ui.month;
   const payments = store.list('payments');
   const providers = providersSorted().filter(matchProp);
-  // Minden aktív szolgáltató megjelenik (a nem esedékesek is), plusz az inaktívak, ha van tételük a hónapban.
+  // Megjelenik: ami esedékes vagy van tétele a hónapban, valamint az ingatlanonként "mindig listázott" szolgáltatók.
   const rows = providers
     .map((pv) => {
       const pays = payments.filter((p) => p.providerId === pv.id && p.period === period);
       let status = statusOf(pv, period, payments);
-      if (status === 'none' && coveredNearby(pv, period, payments)) status = 'covered';
-      return { pv, status, pays };
+      let cover = null;
+      if (status === 'none' && !pays.length) {
+        cover = coveringPayment(pv, period, payments);
+        if (cover || coveredNearby(pv, period, payments)) status = 'covered';
+      }
+      return { pv, status, pays, cover };
     })
-    .filter((r) => r.pays.length || (r.pv.active !== false && (!r.pv.until || period <= r.pv.until)));
+    .filter((r) => r.pays.length || (r.status !== 'none' && r.status !== 'covered')
+      || (r.pv.active !== false && (!r.pv.until || period <= r.pv.until) && alwaysListed(r.pv)));
   const isDueRow = (r) => r.status !== 'none' && r.status !== 'covered';
   const dueRows = rows.filter(isDueRow);
 
@@ -243,9 +250,10 @@ function viewOverview() {
   const doneCount = dueRows.length - openRows.length;
   const pct = dueRows.length ? Math.round((doneCount / dueRows.length) * 100) : 0;
   const provIds = new Set(providers.map((p) => p.id));
-  const monthTotal = (per) => payments.filter((p) => p.period === per && provIds.has(p.providerId)).reduce((a, p) => a + Number(p.amount || 0), 0);
-  const prevMonth = monthTotal(addMonths(period, -1));
-  const lastYear = monthTotal(addMonths(period, -12));
+  // összehasonlítás időarányosan: a két-/háromhavi számlák az elszámolási időszakukra szétosztva
+  const cmpNow = monthTotalAccrual(providers, period, payments);
+  const cmpPrev = monthTotalAccrual(providers, addMonths(period, -1), payments);
+  const cmpYear = monthTotalAccrual(providers, addMonths(period, -12), payments);
   const isCurrent = period === currentPeriod();
   const older = isCurrent || period > currentPeriod() ? overdueBefore(providers, payments, period, 12) : [];
   const openOther = openInvoices(payments).filter((p) => p.period !== period && provIds.has(p.providerId));
@@ -271,8 +279,7 @@ function viewOverview() {
     <div class="stats">
       <div class="stat ${dueRows.length && !openRows.length ? 'good' : ''}"><div class="stat-label">Fizetve</div><div class="stat-value">${money(paidSum)}</div><div class="stat-sub">${doneCount} / ${dueRows.length} tétel</div></div>
       <div class="stat"><div class="stat-label">Hátra (becsült)</div><div class="stat-value">${money(openSum)}</div><div class="stat-sub">${openRows.length} tétel</div></div>
-      <div class="stat"><div class="stat-label">Havi összesen (becsült)</div><div class="stat-value">${money(paidSum + openSum)}</div><div class="stat-sub">fizetett + hátralévő</div></div>
-      <div class="stat"><div class="stat-label">Összehasonlítás</div><div class="stat-sub cmp">előző hónap: <b>${money(prevMonth)}</b><br>tavaly ${MONTHS[Number(period.slice(5)) - 1]}: <b>${money(lastYear)}</b></div></div>
+      <div class="stat"><div class="stat-label">Ebben a hónapban fizetendő</div><div class="stat-value">${money(paidSum + openSum)}</div><div class="stat-sub">fizetett + hátralévő</div></div>
     </div>
     ${dueRows.length ? `<div class="progress ${openRows.length ? '' : 'done'}">
       <div class="progress-bar" style="width:${pct}%"></div>
@@ -309,16 +316,70 @@ function viewOverview() {
         ${groupHead(pid, list)}
         ${list.sort((a, b) => order[a.status] - order[b.status]).map(itemRow).join('')}
       </section>`).join('')}</div>
-    <p class="center"><button class="btn" data-action="pay" data-free="1" data-period="${period}">+ Új számla / fizetés rögzítése</button></p>`;
+    <p class="center"><button class="btn" data-action="pay" data-free="1" data-period="${period}">+ Új számla / fizetés rögzítése</button></p>
+    ${rows.length ? compareCard(period, cmpNow, cmpPrev, cmpYear) : ''}`;
 }
 
-function itemRow({ pv, status, pays }) {
-  const exp = expectedAmount(pv, store.list('payments'));
+/** Külön összehasonlító kártya: előző hónap és tavalyi azonos hónap, időarányos havi költséggel. */
+function compareCard(period, now, prev, year) {
+  const est = (r) => (r.estimated ? '<small class="muted"> (becsült)</small>' : '');
+  const delta = (a, b) => {
+    if (!b) return '<span class="delta muted">nincs adat</span>';
+    const d = Math.round(((a - b) / b) * 100);
+    if (d === 0) return '<span class="delta">± 0%</span>';
+    return `<span class="delta ${d > 0 ? 'up' : 'down'}">${d > 0 ? '▲' : '▼'} ${Math.abs(d)}%</span>`;
+  };
+  const m = MONTHS[Number(period.slice(5)) - 1];
+  return `
+    <section class="card compare">
+      <h2>Összehasonlítás <small class="muted">– időarányos havi költség</small></h2>
+      <div class="compare-now">${periodLabel(period)}: <b>${money(now.amount)}</b>${est(now)}</div>
+      <div class="compare-grid">
+        <div class="compare-cell">
+          <div class="stat-label">Előző hónaphoz (${periodLabel(addMonths(period, -1))})</div>
+          <div class="stat-value">${money(prev.amount)}${est(prev)}</div>
+          ${delta(now.amount, prev.amount)}
+        </div>
+        <div class="compare-cell">
+          <div class="stat-label">Tavaly ugyanehhez (${Number(period.slice(0, 4)) - 1}. ${m})</div>
+          <div class="stat-value">${money(year.amount)}${est(year)}</div>
+          ${delta(now.amount, year.amount)}
+        </div>
+      </div>
+      <p class="muted small">A két-/háromhavi számlák összege az elszámolási időszak hónapjaira van szétosztva, így a hónapok összevethetők. Ahol még nincs rögzített számla, ott a várható összeg arányos része szerepel (becsült).</p>
+    </section>`;
+}
+
+/** "okt.–nov." jellegű rövid időszak-címke egy tétel elszámolási időszakából. */
+function shortRange(p) {
+  const mo = (d) => MONTHS_SHORT[Number(d.slice(5, 7)) - 1] + '.';
+  if (!p.billFrom || !p.billTo) return billingLabel(p);
+  return p.billFrom.slice(0, 7) === p.billTo.slice(0, 7) ? mo(p.billFrom) : `${mo(p.billFrom)}–${mo(p.billTo)}`;
+}
+
+/** Ingatlanonként beállítható: a szolgáltató akkor is listázódjon, ha a hónapban nem esedékes. */
+function alwaysListed(pv) {
+  const prop = store.get('properties', pv.propertyId);
+  return !(prop?.notListed || []).includes(pv.id);
+}
+
+function itemRow({ pv, status, pays, cover }) {
+  const all = store.list('payments');
+  const exp = expectedAmount(pv, all);
   const paid = pays.filter(isPaid);
   const unpaid = pays.filter((p) => !isPaid(p));
-  const sub = [pv.category, !['paid', 'unpaid', 'none', 'covered'].includes(status) ? `határidő ${shortDate(dueDate(pv, ui.month))}` : '',
-    unpaid.length ? `nyitott: ${money(unpaid.reduce((s, p) => s + Number(p.amount || 0), 0))}` : (exp && !pays.length ? `~${money(exp)}` : ''),
-    METHODS[pv.paymentMethod]].filter(Boolean).map(h).join(' · ');
+  const step = CYCLES[pv.cycle || 'monthly']?.step ?? 1;
+  const multi = step > 1;
+  const quiet = status === 'none' || status === 'covered';
+  let amountTxt = '';
+  if (unpaid.length) amountTxt = `nyitott: ${money(unpaid.reduce((s, p) => s + Number(p.amount || 0), 0))}`;
+  else if (quiet && multi) {
+    const share = monthShare(pv, ui.month, all);
+    amountTxt = share.amount ? `havi ~${money(share.amount)}` : '';
+  } else if (exp && !pays.length) amountTxt = `~${money(exp)}${multi ? ` / ${step} hónap` : ''}`;
+  const sub = [pv.category, multi ? CYCLES[pv.cycle].label.toLowerCase() : '',
+    !['paid', 'unpaid', 'none', 'covered'].includes(status) ? `határidő ${shortDate(dueDate(pv, ui.month))}` : '',
+    amountTxt, quiet ? '' : METHODS[pv.paymentMethod]].filter(Boolean).map(h).join(' · ');
   const paidSum = paid.reduce((s, p) => s + Number(p.amount || 0), 0);
   const last = paid.map((p) => p.paidAt).filter(Boolean).sort().at(-1);
   const who = [...new Set(paid.map((p) => p.paidBy).filter(Boolean))].join(', ');
@@ -333,8 +394,11 @@ function itemRow({ pv, status, pays }) {
   } else {
     side = `<button class="btn pay" data-action="pay" data-provider="${h(pv.id)}" data-period="${ui.month}">Fizetve</button>`;
   }
-  const badge = status === 'paid' ? '' : status === 'none' ? '<span class="badge none">Nem esedékes</span>'
-    : status === 'covered' ? '<span class="badge covered">✓ Ciklusban fizetve</span>'
+  const coverTxt = cover ? (billingLabel(cover) ? `${shortRange(cover)} számla` : `${MONTHS_SHORT[Number(cover.period.slice(5)) - 1]}. havi számla`) : '';
+  const next = status === 'none' ? nextDuePeriod(pv, ui.month) : null;
+  const badge = status === 'paid' ? '' : status === 'none'
+    ? `<span class="badge none">${next ? `Következő számla: ${MONTHS_SHORT[Number(next.slice(5)) - 1]}.` : 'Nem esedékes'}</span>`
+    : status === 'covered' ? `<span class="badge covered">✓ Fizetve${coverTxt ? ` (${h(coverTxt)})` : ' (ciklusban)'}</span>`
     : `<span class="badge ${status}">${STATUS_LABEL[status]}</span>`;
   return `
     <div class="item status-${status}">
@@ -682,8 +746,9 @@ function viewReports() {
   years.sort();
   const filteredProv = providers.filter(matchProp);
   const ids = new Set(filteredProv.map((p) => p.id));
-  const rep = yearReport(ui.year, filteredProv, payments.filter((p) => ids.has(p.providerId)), props);
-  const prev = yearReport(ui.year - 1, filteredProv, payments.filter((p) => ids.has(p.providerId)), props);
+  const opts = { accrual: ui.accrual };
+  const rep = yearReport(ui.year, filteredProv, payments.filter((p) => ids.has(p.providerId)), props, opts);
+  const prev = yearReport(ui.year - 1, filteredProv, payments.filter((p) => ids.has(p.providerId)), props, opts);
   const max = Math.max(...rep.byMonth, 1);
   const monthsWithData = rep.byMonth.filter((x) => x > 0).length;
   // csak azonos hónapokat vetünk össze, és csak ha az előző évben mindegyikre van adat
@@ -701,6 +766,11 @@ function viewReports() {
       </span>
     </div>
     ${propertyFilter()}
+    <div class="chips seg-chips" role="group" aria-label="Számítási mód">
+      <button data-action="accrual" data-on="0" class="chip ${ui.accrual ? '' : 'on'}">Fizetés hónapja szerint</button>
+      <button data-action="accrual" data-on="1" class="chip ${ui.accrual ? 'on' : ''}">Időarányosan (elszámolási időszak szerint)</button>
+    </div>
+    ${ui.accrual ? '<p class="muted small">A két-/háromhavi számlák összege szét van osztva azokra a hónapokra, amelyekre vonatkozik – így a havi oszlopok nem ugrálnak.</p>' : ''}
     <div class="stats">
       <div class="stat"><div class="stat-label">${ui.year} összesen</div><div class="stat-value">${money(rep.total)}</div>
         <div class="stat-sub">${delta == null ? '&nbsp;' : `${delta >= 0 ? '▲' : '▼'} ${Math.abs(delta)}% az előző év azonos időszakához képest`}</div></div>
@@ -874,6 +944,20 @@ function viewSettings() {
     <p class="muted small center">Rezsi v${APP_VERSION}</p>`;
 }
 
+function listedFieldset(id, p) {
+  if (!id) return '';
+  const provs = store.list('providers').filter((x) => x.propertyId === id && x.active !== false)
+    .sort((a, b) => a.name.localeCompare(b.name, 'hu'));
+  if (!provs.length) return '';
+  const off = new Set(p.notListed || []);
+  return `<fieldset class="billing listed">
+      <legend>Mindig listázott fizetések az áttekintőn</legend>
+      <small>A bepipáltak minden hónapban látszanak, akkor is, ha épp nem esedékesek. A többi csak abban a hónapban jelenik meg, amikor esedékes vagy van rögzített tétele.</small>
+      ${provs.map((x) => `<label class="check"><input type="checkbox" name="listed" value="${h(x.id)}" ${off.has(x.id) ? '' : 'checked'}>
+        ${h(x.name)} <small>${[x.category, CYCLES[x.cycle || 'monthly']?.label].filter(Boolean).map(h).join(' · ')}</small></label>`).join('')}
+    </fieldset>`;
+}
+
 function viewPropertyForm(id) {
   const p = id ? store.get('properties', id) : {};
   if (!p) return `<p>Nem található.</p>`;
@@ -883,7 +967,10 @@ function viewPropertyForm(id) {
       e.preventDefault();
       const f = Object.fromEntries(new FormData(form));
       const home = f.home != null;
-      const saved = await store.upsert('properties', { ...p, name: f.name.trim(), address: f.address.trim(), notes: f.notes, home });
+      const provs = id ? store.list('providers').filter((x) => x.propertyId === id) : [];
+      const listed = new Set(new FormData(form).getAll('listed'));
+      const notListed = provs.filter((x) => !listed.has(x.id)).map((x) => x.id);
+      const saved = await store.upsert('properties', { ...p, name: f.name.trim(), address: f.address.trim(), notes: f.notes, home, notListed });
       if (home) { // csak egy lakóingatlan lehet
         for (const o of store.list('properties')) if (o.home && o.id !== saved.id) await store.upsert('properties', { ...o, home: false });
       }
@@ -904,6 +991,7 @@ function viewPropertyForm(id) {
       <label>Cím<input name="address" value="${h(p.address)}"></label>
       <label>Megjegyzés<textarea name="notes" rows="3">${h(p.notes)}</textarea></label>
       <label class="check"><input type="checkbox" name="home" ${p.home ? 'checked' : ''}> 🏠 Lakóingatlan (alapértelmezett az áttekintőn és a kimutatásokban)</label>
+      ${listedFieldset(id, p)}
       <div class="actions">${id ? `<button type="button" class="btn danger" id="prop-delete">Törlés</button>` : ''}<span class="spacer"></span><button class="btn primary">Mentés</button></div>
     </form>`;
 }
@@ -1031,6 +1119,7 @@ document.addEventListener('click', async (e) => {
     case 'month': ui.month = addMonths(ui.month, Number(el.dataset.delta)); render(); break;
     case 'month-today': ui.month = currentPeriod(); render(); break;
     case 'filter': ui.property = el.dataset.id; render(); break;
+    case 'accrual': ui.accrual = el.dataset.on === '1'; render(); break;
     case 'pay': openPayDialog({ providerId: el.dataset.provider, period: el.dataset.period, fixedPeriod: el.dataset.free !== '1' }); break;
     case 'pay-edit': openPayDialog({ paymentId: el.dataset.id, markPaid: el.dataset.mark === '1' }); break;
     case 'goto': location.hash = el.dataset.href; break;
@@ -1126,7 +1215,7 @@ window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); }
 window.addEventListener('online', () => store.sync());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') store.sync(); });
 
-const APP_VERSION = '0.4.0';
+const APP_VERSION = '0.5.0';
 
 (async () => {
   await store.tryAutoUnlock();

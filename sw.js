@@ -1,6 +1,6 @@
 // Offline gyorsítótár az app-héjhoz. A GitHub API hívásokat NEM cache-eljük.
 // Új verzió kiadásakor növeld a VERSION-t.
-const VERSION = 'rezsi-v0.4.0';
+const VERSION = 'rezsi-v0.5.0';
 const ASSETS = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/store.js', 'js/crypto.js', 'js/github.js', 'js/domain.js', 'js/sample.js', 'js/xlsx.js', 'js/importer.js', 'js/export.js', 'js/xlsxwriter.js',
