@@ -583,7 +583,7 @@ function openPayDialog({ providerId, period, paymentId, markPaid = false, fixedP
         </div>
         <small class="muted bill-hint">${!existing && billFromInit ? prefillHint : ''}</small>
       </fieldset>
-      <label class="qty-field">Számlázott mennyiség (<span class="qty-unit">${h(unitOf(pv) || 'egység')}</span>)
+      <label class="qty-field"><span>Számlázott mennyiség (<span class="qty-unit">${h(unitOf(pv) || 'egység')}</span>)</span>
         <input name="quantity" inputmode="decimal" value="${h(existing?.quantity ?? '')}" placeholder="nem kötelező – pl. általánynál üresen hagyható" autocomplete="off"></label>
       <label class="check"><input type="checkbox" name="paid" ${paidNow ? 'checked' : ''}> Kifizetve</label>
       <div class="paid-fields">
@@ -632,7 +632,8 @@ function openPayDialog({ providerId, period, paymentId, markPaid = false, fixedP
   form.period.addEventListener('input', () => { periodManual = true; syncPeriod(); });
   const qtoggle = () => {
     const cur = store.get('providers', form.providerId?.value || pid);
-    $('.qty-field', dlg).hidden = !cur?.metering && !(existing?.quantity != null && existing?.quantity !== '');
+    // Mérhető kategóriánál (áram, gáz, víz, távhő) akkor is mutatjuk, ha a mérés módja még nincs beállítva.
+    $('.qty-field', dlg).hidden = !cur?.metering && !defaultUnit(cur?.category) && !(existing?.quantity != null && existing?.quantity !== '');
     $('.qty-unit', dlg).textContent = unitOf(cur) || 'egység';
   };
   qtoggle();
@@ -663,6 +664,12 @@ function openPayDialog({ providerId, period, paymentId, markPaid = false, fixedP
       invoiceNo, billFrom: f.billFrom || null, billTo: f.billTo || null, label: (f.label || '').trim(), note: (f.note || '').trim(),
       quantity,
     });
+    // Ha mennyiséget adott meg, de a szolgáltatónál nincs mérés beállítva, kapcsoljuk be,
+    // hogy a fogyasztás megjelenjen a szolgáltató adatlapján.
+    const prov = store.get('providers', providerIdFinal);
+    if (quantity != null && prov && !prov.metering) {
+      await store.upsert('providers', { ...prov, metering: 'quantity', unit: prov.unit || defaultUnit(prov.category) });
+    }
     dlg.close();
   });
   dlg.addEventListener('click', async (e) => {
@@ -1381,13 +1388,35 @@ window.addEventListener('hashchange', () => { window.scrollTo(0, 0); render(); }
 window.addEventListener('online', () => store.sync());
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') store.sync(); });
 
-const APP_VERSION = '0.6.0';
+const APP_VERSION = '0.7.0';
 
 (async () => {
   await store.tryAutoUnlock();
   render();
 })();
 
+// Service worker + „Új verzió érhető el” sáv.
+// Az új SW azonnal átveszi az irányítást (skipWaiting), de a már futó oldal még a régi
+// kódot használja – ezért szólunk, és a gombbal újratöltjük.
+function showUpdateBar() {
+  if ($('#update-bar')) return;
+  const bar = document.createElement('div');
+  bar.id = 'update-bar';
+  bar.setAttribute('role', 'status');
+  bar.innerHTML = '<span>Új verzió érhető el</span><button type="button" class="btn small primary">Frissítés</button>';
+  bar.querySelector('button').addEventListener('click', () => {
+    if (document.querySelector('#provider-form, #property-form') && !confirm('A félig kitöltött űrlap elveszik. Frissítsünk?')) return;
+    location.reload();
+  });
+  document.body.appendChild(bar);
+}
+
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  navigator.serviceWorker.register('./sw.js');
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener('controllerchange', () => { if (hadController) showUpdateBar(); });
+  navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).then((reg) => {
+    const check = () => reg.update().catch(() => {});
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') check(); });
+    setInterval(check, 60 * 60 * 1000);
+  });
 }
